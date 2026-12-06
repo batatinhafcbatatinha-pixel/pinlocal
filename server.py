@@ -895,9 +895,27 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
         ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"}
 
 
+class ClientGone(Exception):
+    """O navegador fechou a conexão antes de receber a resposta (recarregou, trocou de app...)."""
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (ClientGone, ConnectionError):
+            self.close_connection = True   # não é erro nosso; ignora em silêncio
+
+    def _flush(self, body=b""):
+        try:
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+        except ConnectionError as e:
+            raise ClientGone() from e
 
     def send(self, code, body, ctype="application/json; charset=utf-8"):
         if not isinstance(body, bytes):
@@ -906,8 +924,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        self._flush(body)
 
     def file(self, path):
         if not path or not os.path.isfile(path):
@@ -927,7 +944,7 @@ class Handler(BaseHTTPRequestHandler):
         if a >= size or a > b:
             self.send_response(416)
             self.send_header("Content-Range", f"bytes */{size}")
-            self.end_headers()
+            self._flush()
             return
         with open(path, "rb") as f:
             f.seek(a)
@@ -937,8 +954,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._flush(body)
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -1042,6 +1058,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(504, {"error": f"O Pinterest demorou pra responder; tente de novo. ({e})"})
         except (KeyError, ValueError) as e:
             self.send(400, {"error": str(e).strip("'")})
+        except ClientGone:
+            raise
         except Exception as e:
             traceback.print_exc()
             self.send(500, {"error": f"{type(e).__name__}: {e}"})
