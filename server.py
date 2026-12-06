@@ -25,11 +25,14 @@ import visual
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("PINLOCAL_DATA") or os.path.join(ROOT, "data")
 COLL_DIR = os.path.join(DATA, "colecoes")
+POSTER_DIR = os.path.join(DATA, "capas")       # capa (imagem) dos vídeos salvos, pra grade e pro aprendizado visual
 DB_PATH = os.path.join(DATA, "pinlocal.db")
 STATIC = os.path.join(ROOT, "static")
 PORT = int(os.environ.get("PINLOCAL_PORT") or 8765)
 
 os.makedirs(COLL_DIR, exist_ok=True)
+os.makedirs(POSTER_DIR, exist_ok=True)
+VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v")
 db_lock = threading.RLock()
 fetch_lock = threading.Lock()
 
@@ -61,8 +64,11 @@ def db():
 
 with db() as _c:
     _c.executescript(SCHEMA)
-    if "emb" not in [r[1] for r in _c.execute("PRAGMA table_info(pins)")]:
+    _cols = [r[1] for r in _c.execute("PRAGMA table_info(pins)")]
+    if "emb" not in _cols:
         _c.execute("ALTER TABLE pins ADD COLUMN emb BLOB")   # vetor visual (CLIP); b'' = falhou
+    if "phash" not in _cols:
+        _c.execute("ALTER TABLE pins ADD COLUMN phash TEXT")  # hash perceptual (duplicatas); '' = falhou
 
 # ---------------------------------------------------------- "algoritmo"
 # Cada pin vem com "visual_annotation" (tags que o próprio Pinterest gera pra imagem).
@@ -110,28 +116,168 @@ def score(pin, weights):
     return s / math.sqrt(1 + len(phrases))
 
 
-def pick_queries(c, k=2):
-    """Escolhe as próximas buscas: seus temas + tags que você mais curte (com um pouco de aleatoriedade)."""
-    cands = {}
-    for r in c.execute("SELECT topic FROM interests"):
-        cands[r["topic"]] = 3.0
+# ------------------------------------------------- temas do seu gosto
+# As tags que você curte viram "temas" (tags parecidas se juntam: "gym", "gym workout" => um tema).
+# O feed reparte as vagas entre os temas: o que você mais curte ganha mais espaço, mas com teto,
+# os outros temas também aparecem, e uma fatia fica pra exploração (coisas fora dos seus temas
+# que mesmo assim combinam com seu gosto, pelo visual e pelas tags).
+
+GENERIC = set("""outfit outfits photo photos photography picture pictures wallpaper wallpapers art girl girls boy boys
+man men woman women aesthetics life summer winter spring autumn black white dark light vintage cute beautiful best
+new old love day night background iphone instagram quotes""".split())
+EXPLORE_SHARE = 0.2      # fatia do feed pra recomendações fora dos seus temas
+TOP_CAP = 0.45           # nenhum tema passa disso do feed, por mais que você curta
+SOFTEN = 0.6             # achata as diferenças de peso entre temas (1 = proporcional puro)
+MAX_TOPICS = 8
+
+
+def content_words(text):
+    return {w for w in re.findall(r"[a-zà-ÿ]{3,}", (text or "").lower()) if w not in STOP and w not in GENERIC}
+
+
+def taste_topics(c, weights=None):
+    """Lista de temas [{label, phrases, words, weight}], do mais forte pro mais fraco."""
+    weights = load_weights(c) if weights is None else weights
+    cands, seen = [], set()
+    for r in c.execute("SELECT topic FROM interests ORDER BY added"):
+        t = r["topic"]
+        cands.append((t, 3.0 + max(weights.get("p:" + t, 0), 0)))
+        seen.add(t)
     for r in c.execute("SELECT term, weight FROM terms WHERE term LIKE 'p:%' AND weight > 0 "
-                       "ORDER BY weight DESC LIMIT 25"):
-        cands[r["term"][2:]] = cands.get(r["term"][2:], 0) + r["weight"]
+                       "ORDER BY weight DESC LIMIT 40"):
+        if r["term"][2:] not in seen:
+            cands.append((r["term"][2:], r["weight"]))
+    cands.sort(key=lambda x: -x[1])
+    topics = []
+    for label, w in cands:
+        ws = content_words(label)
+        if not ws:
+            continue
+        t = next((t for t in topics if t["words"] & ws), None)
+        if t:
+            t["weight"] += w
+            t["phrases"].append(label)
+            if len(ws) <= 3:
+                t["words"] |= ws
+        elif len(topics) < MAX_TOPICS:
+            topics.append({"label": label, "phrases": [label], "words": set(ws), "weight": w})
+    topics.sort(key=lambda t: -t["weight"])
+    return topics
+
+
+def match_topic(words, topics, qwords=frozenset()):
+    """Índice do tema que mais combina com essas palavras (None = fora dos seus temas)."""
+    best, bs = None, 0
+    for i, t in enumerate(topics):
+        sc = len(t["words"] & words) + 2 * len(t["words"] & qwords)
+        if sc > bs:
+            best, bs = i, sc
+    return best
+
+
+def pin_topic(pin, topics, query=None):
+    _, words = features(pin)
+    return match_topic(words, topics, frozenset(content_words(query)))
+
+
+def allot(topics, slots):
+    """Reparte `slots` vagas entre os temas (método D'Hondt com pesos achatados e teto por tema)."""
+    soft = [max(t["weight"], 0.01) ** SOFTEN for t in topics]
+    cap = max(1, math.ceil(slots * TOP_CAP / (1 - EXPLORE_SHARE))) if len(topics) > 1 else slots
+    got = [0] * len(topics)
+    for _ in range(slots):
+        opts = [i for i in range(len(topics)) if got[i] < cap]
+        if not opts:
+            break
+        i = max(opts, key=lambda i: soft[i] / (got[i] + 1))
+        got[i] += 1
+    return got
+
+
+def related_queries(c, topics, exhausted):
+    """Buscas de exploração: tags que você curtiu um pouco mas que não são dos seus temas,
+    ou misturas de duas palavras fortes."""
+    tw = set().union(*(t["words"] for t in topics)) if topics else set()
+    out = [r["term"][2:] for r in c.execute(
+        "SELECT term FROM terms WHERE term LIKE 'p:%' AND weight > 0 ORDER BY weight DESC LIMIT 80")
+        if not (content_words(r["term"][2:]) & tw)]
     top_words = [r["term"][2:] for r in c.execute(
-        "SELECT term FROM terms WHERE term LIKE 'w:%' AND weight > 0 ORDER BY weight DESC LIMIT 12")]
-    if len(top_words) >= 2 and random.random() < 0.3:  # exploração: mistura duas palavras fortes
-        cands[" ".join(random.sample(top_words, 2))] = 1.5
+        "SELECT term FROM terms WHERE term LIKE 'w:%' AND weight > 0 ORDER BY weight DESC LIMIT 12")
+        if r["term"][2:] not in GENERIC]
+    if len(top_words) >= 2:
+        out.append(" ".join(random.sample(top_words, 2)))
+    return [q for q in out if q not in exhausted]
+
+
+def pick_queries(c, k=2):
+    """Escolhe as próximas buscas, equilibrando os temas: tema forte busca mais, mas tema que já tem
+    muito candidato guardado espera a vez; sempre entra também uma busca de exploração de vez em quando."""
+    topics = taste_topics(c)
     exhausted = {r["query"] for r in c.execute("SELECT query FROM queries WHERE exhausted=1")}
-    cands = {q: w for q, w in cands.items() if q not in exhausted}
+    pool = [0] * len(topics)
+    for r in c.execute("SELECT query, COUNT(*) AS n FROM pins WHERE shown=0 AND status='' GROUP BY query"):
+        i = match_topic(content_words(r["query"]), topics)
+        if i is not None:
+            pool[i] += r["n"]
+    cands = {}
+    for i, t in enumerate(topics):
+        qs = [q for q in t["phrases"][:5] if q not in exhausted]
+        if qs:
+            cands[random.choice(qs)] = (t["weight"] ** SOFTEN) / (1 + pool[i] / 20)
+    explore = related_queries(c, topics, exhausted)
+    if explore:
+        total = sum(cands.values()) or 1.0
+        cands[random.choice(explore[:20])] = max(total * 0.3, 0.5)
     chosen = []
     while cands and len(chosen) < k:
         qs, ws = zip(*cands.items())
-        q = random.choices(qs, weights=[max(w, 0.1) for w in ws])[0]
+        q = random.choices(qs, weights=[max(w, 0.05) for w in ws])[0]
         chosen.append(q)
         del cands[q]
     return chosen
 
+# --------------------------------------------- nada de repetido / já salvo
+
+DUP_HAMMING = 6        # bits diferentes no hash perceptual (de 64) pra considerar a mesma imagem
+DUP_COS = 0.955        # similaridade visual (CLIP) a partir da qual é a mesma foto/vídeo
+
+
+class Dedup:
+    """Reconhece pins que você já salvou, ou cópias deles (outra resolução, recompressão, repost),
+    e também repetições dentro do mesmo lote."""
+
+    def __init__(self, c=None):
+        self.sigs, self.media, self.hashes, self.vecs = set(), set(), [], []
+        for r in [] if c is None else c.execute("SELECT sig, data, phash, emb FROM pins p WHERE EXISTS(SELECT 1 FROM saves s WHERE s.sig=p.sig)"):
+            self.add(r["sig"], json.loads(r["data"]), r["phash"], r["emb"])
+
+    @staticmethod
+    def _keys(pin):
+        out = set()
+        for u in (pin.get("video"), pin.get("image")):
+            if u:
+                out.add(os.path.basename(urlparse(u).path))   # mesmo arquivo em outra resolução
+        return out
+
+    def add(self, sig, pin, phash, emb):
+        self.sigs.add(sig)
+        self.media |= self._keys(pin)
+        if phash:
+            self.hashes.append(phash)
+        if emb and visual.ENABLED:
+            self.vecs.append(visual.from_blob(emb))
+
+    def is_dup(self, sig, pin, phash, emb):
+        if sig in self.sigs or (self._keys(pin) & self.media):
+            return True
+        if phash and any(visual.hamming(phash, h) <= DUP_HAMMING for h in self.hashes):
+            return True
+        if emb and self.vecs and visual.ENABLED:
+            if float((visual.np.stack(self.vecs) @ visual.from_blob(emb)).max()) >= DUP_COS:
+                return True
+        return False
+
+# ------------------------------------------------------------- ranking
 
 def fetch_query(query):
     """Busca a próxima página de uma query e guarda os pins novos. Retorna os pins da página."""
@@ -146,8 +292,15 @@ def fetch_query(query):
                   "ON CONFLICT(query) DO UPDATE SET bookmark=excluded.bookmark, exhausted=excluded.exhausted, "
                   "last_used=excluded.last_used", (query, nxt, 0 if nxt else 1, now))
         for p in pins:
-            c.execute("INSERT OR IGNORE INTO pins(sig,data,query,added) VALUES(?,?,?,?)",
-                      (p["sig"], json.dumps(p, ensure_ascii=False), query, now))
+            old = c.execute("SELECT data FROM pins WHERE sig=?", (p["sig"],)).fetchone()
+            if old:
+                prev = json.loads(old["data"])
+                if prev.get("video") and not p.get("video"):
+                    p["video"] = prev["video"]          # não perde um vídeo já resolvido
+                c.execute("UPDATE pins SET data=? WHERE sig=?", (json.dumps(p, ensure_ascii=False), p["sig"]))
+            else:
+                c.execute("INSERT INTO pins(sig,data,query,added) VALUES(?,?,?,?)",
+                          (p["sig"], json.dumps(p, ensure_ascii=False), query, now))
     return pins
 
 
@@ -176,48 +329,83 @@ wake = threading.Event()
 _pool = ThreadPoolExecutor(4)
 
 
+def _load_image(r):
+    try:
+        f = local_image(r["sig"])
+        if f:
+            return visual.Image.open(f)
+        return visual.fetch_image(visual.small_url(json.loads(r["data"])["thumb"]))
+    except Exception:
+        return None
+
+
+def _process(rows):
+    """Calcula hash perceptual (+ vetor visual, se o modelo estiver instalado) das linhas dadas."""
+    imgs = list(_pool.map(_load_image, rows))
+    ok = [(r, im) for r, im in zip(rows, imgs) if im is not None]
+    hashes = {}
+    for r, im in ok:
+        try:
+            hashes[r["sig"]] = visual.dhash(im)
+        except Exception:
+            pass
+    vecs = {}
+    need = [(r, im) for r, im in ok if visual.ENABLED and r["emb"] is None]
+    if need:
+        try:
+            for (r, _), v in zip(need, visual.embed([im for _, im in need])):
+                vecs[r["sig"]] = v
+        except Exception as e:
+            print(f"[aviso] falha no modelo visual: {e}", file=sys.stderr)
+    with db_lock, db() as c:
+        for r in rows:
+            if r["phash"] is None:
+                c.execute("UPDATE pins SET phash=? WHERE sig=?", (hashes.get(r["sig"], ""), r["sig"]))
+            if visual.ENABLED and r["emb"] is None:
+                v = vecs.get(r["sig"])
+                c.execute("UPDATE pins SET emb=? WHERE sig=?", (visual.to_blob(v) if v is not None else b"", r["sig"]))
+
+
+def _missing():
+    return "(phash IS NULL OR emb IS NULL)" if visual.ENABLED else "phash IS NULL"
+
+
 def embed_pending(limit=32, budget=None):
-    """Calcula o vetor visual dos pins que ainda não têm. Prioridade: os que você marcou/salvou."""
-    if not visual.ENABLED:
+    """Calcula hash/vetor visual dos pins que ainda não têm. Prioridade: os que você marcou/salvou."""
+    if not visual.HAVE_PIL:
         return 0
     start, done = time.time(), 0
     with emb_lock:
         while done < limit and (budget is None or time.time() - start < budget):
             with db_lock, db() as c:
                 rows = c.execute(
-                    "SELECT sig, data, status, EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig) AS saved "
-                    "FROM pins WHERE emb IS NULL AND (shown=0 OR status!='' OR "
+                    "SELECT sig, data, status, emb, phash, EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig) AS saved "
+                    f"FROM pins WHERE {_missing()} AND (shown=0 OR status!='' OR "
                     "EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)) "
                     "ORDER BY (status!='' OR saved) DESC, added DESC LIMIT 8").fetchall()
             if not rows:
                 break
-
-            def load(r):
-                try:
-                    f = local_image(r["sig"])
-                    if f:
-                        return visual.Image.open(f)
-                    return visual.fetch_image(visual.small_url(json.loads(r["data"])["thumb"]))
-                except Exception:
-                    return None
-            imgs = list(_pool.map(load, rows))
-            ok = [(r, im) for r, im in zip(rows, imgs) if im is not None]
-            vecs = []
-            if ok:
-                try:
-                    vecs = visual.embed([im for _, im in ok])
-                except Exception as e:
-                    print(f"[aviso] falha no modelo visual: {e}", file=sys.stderr)
-                    ok = []
-            with db_lock, db() as c:
-                for (r, _), v in zip(ok, vecs):
-                    c.execute("UPDATE pins SET emb=? WHERE sig=?", (visual.to_blob(v), r["sig"]))
-                good = {r["sig"] for r, _ in ok}
-                for r in rows:
-                    if r["sig"] not in good:
-                        c.execute("UPDATE pins SET emb=x'' WHERE sig=?", (r["sig"],))
+            _process(rows)
             done += len(rows)
     return done
+
+
+def embed_sigs(sigs, budget=6.0):
+    """Hash/vetor de pins específicos (resultados de busca), com limite de tempo."""
+    if not visual.HAVE_PIL or not sigs:
+        return
+    start = time.time()
+    sigs = list(sigs)
+    with emb_lock:
+        for i in range(0, len(sigs), 16):
+            if time.time() - start > budget:
+                break
+            chunk = sigs[i:i + 16]
+            with db_lock, db() as c:
+                rows = c.execute(f"SELECT sig, data, emb, phash FROM pins WHERE {_missing()} AND sig IN "
+                                 f"({','.join('?' * len(chunk))})", chunk).fetchall()
+            if rows:
+                _process(rows)
 
 
 def background_worker():
@@ -264,43 +452,109 @@ def rank01(values):
     return r
 
 
+def taste_scores(c, cands, weights, jitter=0.12):
+    """cands: lista de (pin, emb). Nota de 'quanto combina com você' (tags + visual), já com um pouco de
+    aleatoriedade. Valores < -0.3 = parecido demais com algo que você rejeitou."""
+    tag_s = [score(p, weights) for p, _ in cands]
+    pos = neg = None
+    if visual.ENABLED and cands:
+        pos, pos_w, neg = taste_vectors(c)
+    if pos is None or len(pos) < 2:
+        return [-1 if t < -1.0 else t + random.uniform(0, 0.6 * jitter / 0.12) for t in tag_s]
+    idx = [i for i, (_, e) in enumerate(cands) if e]
+    vis_rank = [0.45] * len(cands)          # sem vetor ainda: fica no meio
+    if idx:
+        mat = visual.np.stack([visual.from_blob(cands[i][1]) for i in idx])
+        vs, negmax = visual.visual_scores(mat, pos, pos_w, neg)
+        rr = rank01(list(vs))
+        for j, i in enumerate(idx):
+            vis_rank[i] = rr[j]
+            if negmax[j] > 0.9:             # quase igual a algo que você rejeitou
+                vis_rank[i] = -1
+    tr = rank01(tag_s)
+    # O visual pesa mais que as tags; um pouco de aleatoriedade pra variar o feed.
+    return [-1 if tag_s[i] < -1.0 else 0.65 * vis_rank[i] + 0.35 * tr[i] + random.uniform(0, jitter)
+            for i in range(len(cands))]
+
+
+def interleave(groups):
+    """Mistura listas já ordenadas espalhando cada uma pelo feed (nada de blocos de um tema só)."""
+    keyed = []
+    for g in groups:
+        for k, item in enumerate(g):
+            keyed.append(((k + random.uniform(0.1, 0.9)) / len(g), item))
+    keyed.sort(key=lambda x: x[0])
+    return [item for _, item in keyed]
+
+
 def build_feed(n):
     fill_pool(n * 2)                     # normalmente o trabalhador já deixou isso pronto
     embed_pending(limit=40, budget=3)   # o resto fica pro trabalhador em segundo plano
     with db_lock, db() as c:
         weights = load_weights(c)
-        rows = c.execute("SELECT sig, data, emb FROM pins WHERE shown=0 AND status='' "
+        topics = taste_topics(c, weights)
+        dedup = Dedup(c)
+        rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' "
                          "ORDER BY added DESC LIMIT 600").fetchall()
-        cands, tag_s = [], []
+        cands, meta = [], []
         for r in rows:
             p = json.loads(r["data"])
-            s = score(p, weights)
-            if s < -1.0:          # tags parecidas demais com o que você marcou "mostrar menos"
-                c.execute("UPDATE pins SET shown=1 WHERE sig=?", (r["sig"],))
+            if dedup.is_dup(r["sig"], p, r["phash"], r["emb"]):
+                c.execute("UPDATE pins SET shown=1 WHERE sig=?", (r["sig"],))   # já salvo (ou cópia): nunca mostra
                 continue
             cands.append((p, r["emb"]))
-            tag_s.append(s)
-        final = [t + random.uniform(0, 0.6) for t in tag_s]
-        use_visual = False
-        if visual.ENABLED and cands:
-            pos, pos_w, neg = taste_vectors(c)
-            use_visual = len(pos) >= 2
-        if use_visual:
-            idx = [i for i, (_, e) in enumerate(cands) if e]
-            vis_rank = [0.45] * len(cands)          # sem vetor ainda: fica no meio
-            if idx:
-                mat = visual.np.stack([visual.from_blob(cands[i][1]) for i in idx])
-                vs, negmax = visual.visual_scores(mat, pos, pos_w, neg)
-                rr = rank01(list(vs))
-                for j, i in enumerate(idx):
-                    vis_rank[i] = rr[j]
-                    if negmax[j] > 0.9:             # quase igual a algo que você rejeitou
-                        vis_rank[i] = -1
-            tr = rank01(tag_s)
-            # O visual pesa mais que as tags; um pouco de aleatoriedade pra variar o feed.
-            final = [0.65 * vis_rank[i] + 0.35 * tr[i] + random.uniform(0, 0.12) for i in range(len(cands))]
-        order = sorted(range(len(cands)), key=lambda i: -final[i])
-        out = [cands[i][0] for i in order if final[i] > -0.3][:n]
+            meta.append(r)
+        final = taste_scores(c, cands, weights)
+        for i, f in enumerate(final):
+            if f <= -1:                    # tags/visual parecidos demais com o que você marcou "mostrar menos"
+                c.execute("UPDATE pins SET shown=1 WHERE sig=?", (cands[i][0]["sig"],))
+        order = [i for i in sorted(range(len(cands)), key=lambda i: -final[i]) if final[i] > -0.3]
+
+        # Reparte as vagas: temas (proporcional ao gosto, com teto) + exploração.
+        picked, used = [], set()
+        batch = Dedup()                    # sem repetição dentro do mesmo lote
+
+        def take(i):
+            r = meta[i]
+            if i in used or batch.is_dup(r["sig"], cands[i][0], r["phash"], r["emb"]):
+                return False
+            used.add(i)
+            batch.add(r["sig"], cands[i][0], r["phash"], r["emb"])
+            return True
+
+        if topics:
+            groups_idx = {}
+            for i in order:
+                groups_idx.setdefault(pin_topic(cands[i][0], topics, meta[i]["query"]), []).append(i)
+            explore_n = max(1, round(n * EXPLORE_SHARE))
+            quota = allot(topics, n - explore_n)
+            groups = []
+            for key, q in list(enumerate(quota)) + [(None, explore_n)]:
+                g = []
+                for i in groups_idx.get(key, []):
+                    if len(g) >= q:
+                        break
+                    if take(i):
+                        g.append(i)
+                if g:
+                    groups.append(g)
+            # Faltou candidato em algum tema: completa com os melhores que sobraram.
+            extra = []
+            for i in order:
+                if sum(map(len, groups)) + len(extra) >= n:
+                    break
+                if take(i):
+                    extra.append(i)
+            if extra:
+                groups.append(extra)
+            picked = interleave(groups)
+        else:
+            for i in order:
+                if len(picked) >= n:
+                    break
+                if take(i):
+                    picked.append(i)
+        out = [cands[i][0] for i in picked]
         for p in out:
             c.execute("UPDATE pins SET shown=1 WHERE sig=?", (p["sig"],))
         res = decorate(c, out)
@@ -308,14 +562,82 @@ def build_feed(n):
     return res
 
 
-def search_feed(query):
+def _rows_for(c, pins):
+    out = {}
+    for p in pins:
+        r = c.execute("SELECT status, emb, phash FROM pins WHERE sig=?", (p["sig"],)).fetchone()
+        out[p["sig"]] = r
+    return out
+
+
+def search_feed(query, page=0):
+    """Busca seguindo seu gosto. Na 1ª página: primeiro o termo buscado combinado com seus temas mais
+    fortes (ex.: 'michael jackson' + 'academia'/'praia'), ordenado pelo seu gosto; depois os resultados
+    normais da busca. Nas páginas seguintes: os resultados normais, levemente reordenados pelo gosto."""
+    qwords = content_words(query) or set(re.findall(r"[a-zà-ÿ0-9]{2,}", query.lower()))
+    combos = []
     with db_lock, db() as c:
-        c.execute("DELETE FROM queries WHERE query=? AND exhausted=1", (query,))
+        if page == 0:
+            c.execute("DELETE FROM queries WHERE query=? AND exhausted=1", (query,))
+            topics = [t for t in taste_topics(c) if not (t["words"] & qwords)][:3]
+            combos = [(f"{query} {t['label']}", t["weight"] ** SOFTEN) for t in topics]
+            for cq, _ in combos:
+                c.execute("DELETE FROM queries WHERE query=? AND exhausted=1", (cq,))
+    personal, pweight = [], {}
     with fetch_lock:
-        pins = fetch_query(query)
+        for cq, w in combos:
+            try:
+                got = fetch_query(cq)
+            except Exception as e:
+                print(f"[aviso] busca '{cq}' falhou: {e}", file=sys.stderr)
+                continue
+            for p in got:
+                pweight.setdefault(p["sig"], (cq, w))
+            personal += got
+        base = fetch_query(query)
+    # O resultado combinado tem que ser mesmo sobre o que você buscou; senão vai pro bloco normal.
+    def about(p):
+        _, words = features(p)
+        return not qwords or bool(qwords & words)
+    rest = [p for p in personal if not about(p)]
+    personal = [p for p in personal if about(p)]
+    base = base + rest
+    embed_sigs([p["sig"] for p in personal + base])
     with db_lock, db() as c:
-        pins = [p for p in pins if (c.execute("SELECT status FROM pins WHERE sig=?", (p["sig"],))
-                                     .fetchone() or {"status": ""})["status"] != "disliked"]
+        weights = load_weights(c)
+        dedup = Dedup(c)
+        info = _rows_for(c, personal + base)
+
+        def clean(pins):
+            out = []
+            for p in pins:
+                r = info.get(p["sig"])
+                if r and r["status"] == "disliked":
+                    continue
+                if dedup.is_dup(p["sig"], p, r and r["phash"], r and r["emb"]):
+                    continue
+                dedup.add(p["sig"], p, r and r["phash"], r and r["emb"])   # também tira repetidos entre si
+                out.append(p)
+            return out
+
+        personal, base = clean(personal), clean(base)
+        if personal:
+            sc = taste_scores(c, [(p, info[p["sig"]]["emb"]) for p in personal], weights, jitter=0.05)
+            # Cada tema em ordem de gosto; os temas se intercalam, o mais forte aparecendo mais vezes no topo.
+            groups = {}
+            for i in sorted(range(len(personal)), key=lambda i: -sc[i]):
+                if sc[i] > -0.3:
+                    groups.setdefault(pweight[personal[i]["sig"]], []).append(personal[i])
+            keyed = [((k + random.uniform(0.1, 0.9)) / w, p)
+                     for (_, w), g in groups.items() for k, p in enumerate(g)]
+            personal = [p for _, p in sorted(keyed, key=lambda x: x[0])]
+        if base:
+            # Mantém a relevância da busca (posição original) e usa o gosto como desempate.
+            sc = taste_scores(c, [(p, info[p["sig"]]["emb"]) for p in base], weights, jitter=0.05)
+            pr = [1 - i / max(1, len(base) - 1) for i in range(len(base))]
+            key = [0.6 * pr[i] + 0.4 * max(sc[i], 0) if sc[i] > -0.3 else -9 for i in range(len(base))]
+            base = [base[i] for i in sorted(range(len(base)), key=lambda i: -key[i]) if key[i] > -9]
+        pins = personal + base
         for p in pins:
             c.execute("UPDATE pins SET shown=1 WHERE sig=?", (p["sig"],))
         return decorate(c, pins)
@@ -325,8 +647,30 @@ def decorate(c, pins):
     for p in pins:
         r = c.execute("SELECT status FROM pins WHERE sig=?", (p["sig"],)).fetchone()
         p["status"] = r["status"] if r else ""
-        p["saved_in"] = [x[0] for x in c.execute("SELECT collection_id FROM saves WHERE sig=?", (p["sig"],))]
+        files = c.execute("SELECT collection_id, file FROM saves WHERE sig=?", (p["sig"],)).fetchall()
+        p["saved_in"] = [x["collection_id"] for x in files]
+        p["local_video"] = any(x["file"].lower().endswith(VIDEO_EXT) for x in files)
     return pins
+
+
+def resolve_video(sig):
+    """URL do MP4 do pin; se a busca não trouxe, pega do pin completo e guarda."""
+    with db_lock, db() as c:
+        pin = get_pin(c, sig)
+    if not pin:
+        raise KeyError("pin desconhecido")
+    if pin.get("video") or not pin.get("is_video"):
+        return pin.get("video")
+    try:
+        url = pinterest.pin_video(pin.get("id"))
+    except Exception as e:
+        print(f"[aviso] não achei o vídeo do pin {sig}: {e}", file=sys.stderr)
+        return None
+    if url:
+        pin["video"] = url
+        with db_lock, db() as c:
+            c.execute("UPDATE pins SET data=? WHERE sig=?", (json.dumps(pin, ensure_ascii=False), sig))
+    return url
 
 
 def get_pin(c, sig):
@@ -406,15 +750,32 @@ def save_pin(sig, cid):
         existing = c.execute("SELECT file FROM saves WHERE sig=? LIMIT 1", (sig,)).fetchone()
     folder = coll_path(name)
     os.makedirs(folder, exist_ok=True)
-    ext = os.path.splitext(urlparse(pin["image"]).path)[1] or ".jpg"
-    dest = os.path.join(folder, sig + ext)
     if existing and os.path.exists(existing["file"]):
+        dest = os.path.join(folder, os.path.basename(existing["file"]))
         shutil.copyfile(existing["file"], dest)
     else:
-        try:
-            pinterest.download(pin["image"], dest)
-        except Exception:
-            pinterest.download(pin["thumb"], dest)
+        dest = None
+        vurl = resolve_video(sig) if pin.get("is_video") or pin.get("video") else None
+        if vurl:
+            try:
+                dest = os.path.join(folder, sig + (os.path.splitext(urlparse(vurl).path)[1] or ".mp4"))
+                pinterest.download(vurl, dest)
+                poster = os.path.join(POSTER_DIR, sig + ".jpg")
+                if not os.path.exists(poster):
+                    try:
+                        pinterest.download(pin["image"], poster)
+                    except Exception:
+                        pinterest.download(pin["thumb"], poster)
+            except Exception as e:
+                print(f"[aviso] vídeo não baixou, salvando a imagem: {e}", file=sys.stderr)
+                dest = None
+        if not dest:
+            ext = os.path.splitext(urlparse(pin["image"]).path)[1] or ".jpg"
+            dest = os.path.join(folder, sig + ext)
+            try:
+                pinterest.download(pin["image"], dest)
+            except Exception:
+                pinterest.download(pin["thumb"], dest)
     with db_lock, db() as c:
         first_save = not c.execute("SELECT 1 FROM saves WHERE sig=?", (sig,)).fetchone()
         c.execute("INSERT INTO saves(sig,collection_id,file,saved_at) VALUES(?,?,?,?)",
@@ -423,6 +784,7 @@ def save_pin(sig, cid):
             bump(c, pin, W_SAVE)
         if c.execute("SELECT length(emb) FROM pins WHERE sig=?", (sig,)).fetchone()[0] == 0:
             c.execute("UPDATE pins SET emb=NULL WHERE sig=?", (sig,))  # tenta de novo com o arquivo local
+        c.execute("UPDATE pins SET phash=NULL WHERE sig=? AND phash=''", (sig,))
     wake.set()
 
 
@@ -438,6 +800,11 @@ def unsave_pin(sig, cid):
                 bump(c, pin, -W_SAVE)
     if os.path.exists(r["file"]):
         os.remove(r["file"])
+    with db_lock, db() as c:
+        still = c.execute("SELECT 1 FROM saves WHERE sig=?", (sig,)).fetchone()
+    poster = os.path.join(POSTER_DIR, sig + ".jpg")
+    if not still and os.path.exists(poster):
+        os.remove(poster)
 
 
 def collection_pins(cid):
@@ -478,18 +845,29 @@ def delete_collection(cid):
     shutil.rmtree(coll_path(name), ignore_errors=True)
 
 
-def local_image(sig):
+def local_media(sig):
+    """Arquivo salvo do pin (imagem ou vídeo)."""
     with db_lock, db() as c:
         for r in c.execute("SELECT file FROM saves WHERE sig=?", (sig,)):
             if os.path.exists(r["file"]):
                 return r["file"]
     return None
 
+
+def local_image(sig):
+    """Imagem salva do pin; pra vídeo, a capa."""
+    f = local_media(sig)
+    if f and f.lower().endswith(VIDEO_EXT):
+        poster = os.path.join(POSTER_DIR, sig + ".jpg")
+        return poster if os.path.exists(poster) else None
+    return f
+
 # ---------------------------------------------------------------- HTTP
 
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-        ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml"}
+        ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
+        ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -509,8 +887,33 @@ class Handler(BaseHTTPRequestHandler):
     def file(self, path):
         if not path or not os.path.isfile(path):
             return self.send(404, {"error": "não encontrado"})
+        ctype = MIME.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
+        size = os.path.getsize(path)
+        m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range") or "")
+        if not m or not (m.group(1) or m.group(2)):
+            with open(path, "rb") as f:
+                return self.send(200, f.read(), ctype)
+        # Range: o navegador pede pedaços pra tocar/avançar vídeos
+        if m.group(1):
+            a = int(m.group(1))
+            b = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+        else:
+            a, b = max(0, size - int(m.group(2))), size - 1
+        if a >= size or a > b:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.end_headers()
+            return
         with open(path, "rb") as f:
-            self.send(200, f.read(), MIME.get(os.path.splitext(path)[1].lower(), "application/octet-stream"))
+            f.seek(a)
+            body = f.read(b - a + 1)
+        self.send_response(206)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -537,9 +940,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self.file(p if p.startswith(STATIC) else None)
                 if path.startswith("/img/"):
                     return self.file(local_image(path[5:]))
+                if path.startswith("/media/"):
+                    return self.file(local_media(path[7:]))
+                if path == "/api/video":
+                    return self.send(200, {"url": resolve_video(qs["sig"])})
                 if path == "/api/feed":
                     q = qs.get("q", "").strip()
-                    return self.send(200, search_feed(q) if q else build_feed(int(qs.get("n", 30))))
+                    if q:
+                        return self.send(200, search_feed(q, int(qs.get("page", 0))))
+                    return self.send(200, build_feed(int(qs.get("n", 30))))
                 if path == "/api/collections":
                     return self.send(200, list_collections())
                 if path == "/api/collection":

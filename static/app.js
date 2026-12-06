@@ -82,8 +82,34 @@ function card(p, opts) {
     </div>
     ${p.title ? `<div class="title">${esc(p.title)}</div>` : ""}`;
   el.addEventListener("click", e => onCardClick(e, el, p, opts));
+  if (isVideo(p)) hoverPlay(el, p, opts);
   paint(el, p);
   return el;
+}
+
+// ------------------------------------------------------------ vídeos
+const isVideo = p => !!(p.video || p.is_video || p.local_video);
+async function videoSrc(p, opts = {}) {
+  if (opts.local && p.local_video) return `/media/${p.sig}`;
+  if (p.video) return p.video;
+  if (!p.is_video) return null;
+  try { p.video = (await api(`/api/video?sig=${encodeURIComponent(p.sig)}`)).url; } catch { p.video = null; }
+  return p.video;
+}
+function hoverPlay(el, p, opts) {
+  const wrap = $(".imgwrap", el);
+  let v = null, on = false;
+  wrap.addEventListener("mouseenter", async () => {
+    on = true;
+    if (!(p.video || (opts.local && p.local_video))) return;   // na grade só toca se a URL já veio; o resto no clique
+    const src = await videoSrc(p, opts);
+    if (!on || !src || v) return;
+    v = document.createElement("video");
+    Object.assign(v, { src, muted: true, loop: true, playsInline: true, autoplay: true });
+    v.className = "preview";
+    wrap.insertBefore(v, $(".badges", wrap));
+  });
+  wrap.addEventListener("mouseleave", () => { on = false; if (v) { v.remove(); v = null; } });
 }
 
 function paint(el, p) {
@@ -94,7 +120,8 @@ function paint(el, p) {
   const badges = $(".badges", el);
   if (badges) {
     const n = (p.saved_in || []).length;
-    badges.innerHTML = n ? `<span class="badge saved">Salvo${n > 1 ? ` (${n})` : ""}</span>` : "";
+    badges.innerHTML = (isVideo(p) ? `<span class="badge video">▶ Vídeo</span>` : "")
+      + (n ? `<span class="badge saved">Salvo${n > 1 ? ` (${n})` : ""}</span>` : "");
   }
 }
 const repaint = p => document.querySelectorAll(`.card[data-sig="${p.sig}"]`).forEach(el => paint(el, p));
@@ -190,7 +217,7 @@ function openPin(p, opts = {}) {
   const src = opts.local ? `/img/${p.sig}` : p.image;
   const similar = (p.annotations || []).slice(0, 2).join(" ") || p.title;
   m.innerHTML = `<div class="sheet">
-    <div class="pic"><img referrerpolicy="no-referrer" src="${esc(src)}" alt="${esc(p.alt)}"></div>
+    <div class="pic"><img referrerpolicy="no-referrer" src="${esc(opts.local ? src : (isVideo(p) ? p.thumb : src))}" alt="${esc(p.alt)}"></div>
     <div class="info">
       <button class="ghost close" data-x>✕</button>
       <div class="acts">
@@ -202,11 +229,22 @@ function openPin(p, opts = {}) {
       ${p.description ? `<p>${esc(p.description)}</p>` : ""}
       ${p.alt ? `<div class="muted">${esc(p.alt)}</div>` : ""}
       ${p.link ? `<a class="muted" href="${esc(p.link)}" target="_blank" rel="noreferrer noopener">Fonte: ${esc(p.link)}</a>` : ""}
-      <a class="muted" href="${esc(src)}" target="_blank" rel="noreferrer noopener">Abrir imagem em tamanho original</a>
+      <a class="muted" data-orig href="${esc(src)}" target="_blank" rel="noreferrer noopener">Abrir imagem em tamanho original</a>
       ${(p.annotations || []).length ? `<div class="muted">Tags (clique pra buscar):</div>
         <div class="tags">${p.annotations.map(a => `<span data-tag="${esc(a)}">${esc(a)}</span>`).join("")}</div>` : ""}
     </div></div>`;
   m.classList.remove("hidden");
+  if (isVideo(p)) {
+    videoSrc(p, opts).then(vsrc => {
+      const pic = $(".pic", m);
+      if (!vsrc || !pic || !m.contains(pic)) return;
+      const v = document.createElement("video");
+      Object.assign(v, { src: vsrc, controls: true, autoplay: true, loop: true, playsInline: true, poster: opts.local ? src : p.thumb });
+      pic.replaceChildren(v);
+      const a = $("[data-orig]", m);
+      if (a) { a.href = vsrc; a.textContent = "Abrir vídeo"; }
+    });
+  }
   const sync = () => {
     $('[data-a="like"]', m).classList.toggle("primary", p.status === "liked");
     $('[data-a="dislike"]', m).classList.toggle("primary", p.status === "disliked");
@@ -318,8 +356,9 @@ async function feedPage() {
   const gridEl = document.createElement("div");
   gridEl.className = "grid"; app.append(gridEl);
   const grid = new Grid(gridEl);
-  const url = q ? `/api/feed?q=${encodeURIComponent(q)}` : "/api/feed?n=30";
-  current = { grid, observer: infinite(grid, () => api(url)) };
+  let page = 0;   // página 0 da busca = resultados combinados com seu gosto primeiro
+  const url = () => q ? `/api/feed?q=${encodeURIComponent(q)}&page=${page++}` : "/api/feed?n=30";
+  current = { grid, observer: infinite(grid, () => api(url())) };
 }
 
 async function collectionsPage() {

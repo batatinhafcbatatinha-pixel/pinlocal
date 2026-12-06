@@ -34,6 +34,18 @@ viram as próximas buscas, e é assim que pins novos chegam até o filtro visual
 Ordem final: 65% visual + 35% tags + uma pitada de aleatoriedade pra não ficar repetitivo.
 Um trabalhador em segundo plano deixa o próximo lote buscado e analisado enquanto você rola a página.
 
+**Variedade:** as tags que você curte viram *temas* (tags parecidas se juntam, ex.: "gym" e "gym workout").
+O feed reparte as vagas: o tema que você mais curte ganha mais espaço (no máximo ~45%), os outros temas
+também aparecem, e ~20% são recomendações fora dos seus temas que combinam com seu gosto. Tudo intercalado.
+
+**Busca:** ao buscar, primeiro vêm resultados do termo combinado com seus temas mais fortes
+(ex.: "michael jackson" + academia, + praia), depois os resultados normais, levemente ordenados pelo seu gosto.
+
+**Nada repetido:** o que você já salvou não aparece de novo no feed nem na busca, nem cópias dele
+(mesma imagem em outra resolução, recomprimida ou repostada), graças a um hash perceptual + o vetor visual.
+
+**Vídeos:** pins de vídeo tocam no app (prévia ao passar o mouse, player ao abrir) e são salvos como .mp4.
+
 ## Bom saber
 - Usa endpoints internos (não oficiais) do site do Pinterest. Se a busca parar de funcionar um dia, o ajuste é em `pinterest.py`.
 - Tem um intervalo de 2s entre requisições ao Pinterest pra não ter seu IP limitado.

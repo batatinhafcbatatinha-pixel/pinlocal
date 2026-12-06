@@ -15,8 +15,15 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 
 try:
     import numpy as np
-    import onnxruntime as ort
     from PIL import Image
+    HAVE_PIL = True   # basta isso pro detector de duplicatas (hash perceptual)
+except Exception as e:  # noqa: BLE001
+    HAVE_PIL, _pil_err = False, e
+
+try:
+    if not HAVE_PIL:
+        raise _pil_err
+    import onnxruntime as ort
     ENABLED = os.path.exists(MODEL)
     ERROR = None if ENABLED else "modelo não encontrado (rode setup.py)"
 except Exception as e:  # noqa: BLE001
@@ -65,6 +72,18 @@ def embed(images):
     x = np.stack([_prep(i) for i in images])
     e = _session().run(None, {"pixel_values": x})[0].astype(np.float32)
     return e / np.linalg.norm(e, axis=1, keepdims=True)
+
+
+def dhash(img, size=8):
+    """Hash perceptual (dHash, 64 bits em hex): a mesma imagem em outra resolução,
+    recomprimida ou levemente redimensionada dá um hash igual ou quase igual."""
+    g = np.asarray(img.convert("L").resize((size + 1, size), Image.BILINEAR), np.int16)
+    bits = (g[:, 1:] > g[:, :-1]).flatten()
+    return "%016x" % int("".join("1" if b else "0" for b in bits), 2)
+
+
+def hamming(a, b):
+    return bin(int(a, 16) ^ int(b, 16)).count("1")
 
 
 def to_blob(v):
