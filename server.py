@@ -76,7 +76,10 @@ with db() as _c:
         _c.execute("ALTER TABLE pins ADD COLUMN phash TEXT")  # hash perceptual (duplicatas); '' = falhou
     if "status_at" not in _cols:
         _c.execute("ALTER TABLE pins ADD COLUMN status_at REAL")  # quando curtiu/rejeitou (antigos: usa 'added')
+    if "ai" not in _cols:
+        _c.execute("ALTER TABLE pins ADD COLUMN ai INTEGER DEFAULT 0")  # 1 = você marcou "É IA"; 2 = filtro escondeu
     _c.execute("CREATE INDEX IF NOT EXISTS pins_status ON pins(status, status_at)")
+    _c.execute("CREATE INDEX IF NOT EXISTS pins_ai ON pins(ai)")
     _c.execute("CREATE INDEX IF NOT EXISTS saves_time ON saves(saved_at)")
 
 # ---------------------------------------------------------- "algoritmo"
@@ -140,16 +143,17 @@ def _taste_key_now(c):
     return tuple(c.execute(
         "SELECT (SELECT COUNT(*) FROM pins WHERE status!=''), (SELECT MAX(status_at) FROM pins), "
         "(SELECT COUNT(*) FROM saves), (SELECT MAX(saved_at) FROM saves), "
-        "(SELECT COUNT(*) FROM muted), (SELECT group_concat(term) FROM muted)").fetchone())
+        "(SELECT COUNT(*) FROM muted), (SELECT group_concat(term) FROM muted), "
+        "(SELECT COUNT(*) FROM pins WHERE ai=1)").fetchone())
 
 
 def taste_rows(c):
     """Pins que você curtiu/salvou/rejeitou, com o peso de cada um já com o decaimento."""
     now, out = time.time(), []
-    for r in c.execute("SELECT sig, data, emb, status, COALESCE(status_at, added) AS st, "
+    for r in c.execute("SELECT sig, data, emb, status, ai, COALESCE(status_at, added) AS st, "
                        "(SELECT MIN(saved_at) FROM saves s WHERE s.sig=pins.sig) AS sv FROM pins "
                        "WHERE status!='' OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)"):
-        pos = (W_LIKE * decay(r["st"], now) if r["status"] == "liked" else 0.0) \
+        pos = 0.0 if r["ai"] == 1 else (W_LIKE * decay(r["st"], now) if r["status"] == "liked" else 0.0) \
             + (W_SAVE * decay(r["sv"], now) if r["sv"] else 0.0)
         neg = W_DISLIKE * decay(r["st"], now) if r["status"] == "disliked" else 0.0
         out.append((r, pos, neg))
@@ -435,6 +439,74 @@ def pick_queries(c, k=2):
         chosen.append(q)
         del cands[q]
     return chosen
+
+# ------------------------------------------------- filtro de conteúdo de IA
+# O Pinterest só filtra IA pra conta logada (e não manda nenhuma marcação de IA pro visitante anônimo).
+# 1) Texto: só termos inequívocos ("midjourney", "ai-generated", "gerada com IA", #aiart...). Esconde.
+# 2) Visual: aprende SÓ com o que você marca "É IA" (os pins achados pelo texto não servem de exemplo:
+#    testando, o detector aprendia o assunto deles, batom e academia, e não o "jeito" de IA).
+#    Esconde o que é quase igual a algo marcado e mais parecido com isso do que com seus favoritos.
+AI_TEXT = re.compile(
+    r"(midjourney|stable ?diffusion|\bai[- ]generated\b|\bgenerated (by|with|using) (an )?ai\b|\bmade (with|by|using) ai\b"
+    r"|#ai(art|artwork|generated|girl|model|influencer|photo|photography|beauty|woman|women|creator)\b|#midjourney"
+    r"|#stablediffusion|\bgerad[oa]s? (por|com) (ia|ai|intelig[eê]ncia artificial)\b"
+    r"|\b(feit|criad)[oa]s? (por|com) (ia|ai|intelig[eê]ncia artificial)\b"
+    r"|\b(arte|imagem|foto|modelo|influencer|garota|mulher) (de|com|por|feita com|gerada por) (ia|ai)\b"
+    r"|\bai (art|artwork|influencer|model|girl)\b|\b(arte|garota|mulher|modelo|influencer) (ia|ai)\b|\bnano banana\b)", re.I)
+AI_MIN_MARKS = 5       # o visual só entra depois de 5 pins marcados "É IA"
+AI_SIM = 0.88          # quase igual a um pin marcado...
+AI_MARGIN = 0.03       # ... e mais parecido com ele do que com seus favoritos
+_aicache = {"key": None, "A": None, "P": None, "n": 0}
+
+
+def ai_text(pin):
+    m = AI_TEXT.search(" | ".join([pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:500]]
+                                  + list(pin.get("annotations") or [])))
+    return m.group(0) if m else None
+
+
+def ai_model(c):
+    key = _taste_key(c)
+    if key != _aicache["key"]:
+        np = visual.np if visual.ENABLED else None
+        A = [r["emb"] for r in c.execute("SELECT emb FROM pins WHERE ai=1 AND length(emb)>0")] if np else []
+        P = [r["emb"] for r, pw, _ in taste_rows(c) if pw > 0 and r["emb"]] if np else []
+        _aicache.update(key=key, n=len(A),
+                        A=np.stack([visual.from_blob(e) for e in A]) if len(A) >= AI_MIN_MARKS else None,
+                        P=np.stack([visual.from_blob(e) for e in P]) if P else None)
+    return _aicache
+
+
+def ai_check(c, items):
+    """items: [(pin, emb)] -> lista de motivo (None = ok, 'texto: ...' ou 'visual') e detalhes do visual."""
+    m = ai_model(c)
+    out, info = [], []
+    for p, emb in items:
+        t = ai_text(p)
+        d = None
+        if m["A"] is not None and emb:
+            v = visual.from_blob(emb)
+            a = float((m["A"] @ v).max())
+            r = float(visual.np.sort(m["P"] @ v)[-3:].mean()) if m["P"] is not None else 0.0
+            d = {"ai_sim": round(a, 2), "real_sim": round(r, 2)}
+        out.append(f"texto: “{t}”" if t else "visual" if d and d["ai_sim"] >= AI_SIM and
+                   d["ai_sim"] - d["real_sim"] >= AI_MARGIN else None)
+        info.append(d)
+    return out, info
+
+
+def ai_drop(c, pins, info):
+    """Tira os pins de IA da lista (info: sig -> linha com emb/ai) e marca como escondidos."""
+    flags, _ = ai_check(c, [(p, info[p["sig"]]["emb"] if info.get(p["sig"]) else None) for p in pins])
+    keep = []
+    for p, f in zip(pins, flags):
+        r = info.get(p["sig"])
+        if f or (r and r["ai"] == 1):
+            c.execute("UPDATE pins SET ai=CASE WHEN ai=1 THEN 1 ELSE 2 END, shown=1 WHERE sig=?", (p["sig"],))
+        else:
+            keep.append(p)
+    return keep
+
 
 # --------------------------------------------- nada de repetido / já salvo
 
@@ -745,7 +817,7 @@ def build_feed(n):
         weights = load_weights(c)
         topics = taste_topics(c, weights)
         dedup = Dedup(c)
-        rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' "
+        rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' AND ai=0 "
                          "ORDER BY added DESC LIMIT 600").fetchall()
         cands, meta = [], []
         for r in rows:
@@ -755,6 +827,13 @@ def build_feed(n):
                 continue
             cands.append((p, r["emb"]))
             meta.append(r)
+        flags, _ = ai_check(c, cands)
+        if any(flags):                     # conteúdo de IA: some do feed
+            for f, (p, _) in zip(flags, cands):
+                if f:
+                    c.execute("UPDATE pins SET ai=2, shown=1 WHERE sig=?", (p["sig"],))
+            cands = [x for f, x in zip(flags, cands) if not f]
+            meta = [x for f, x in zip(flags, meta) if not f]
         final = taste_scores(c, cands, weights)
         for i, f in enumerate(final):
             if f <= -1:                    # tags/visual parecidos demais com o que você marcou "mostrar menos"
@@ -836,6 +915,10 @@ def explain(sig):
         down = sorted(((t, w) for t, w in tags.items() if w < -0.05), key=lambda x: x[1])[:6]
         ti = pin_topic(pin, topics, row["query"])
         avoided = [t for t, ws in avoid_list(c) if t in phrases or ws <= words]
+        aif, aid = ai_check(c, [(pin, row["emb"])])
+        m = ai_model(c)
+        ai = {"flag": aif[0], "marks": m["n"], "need": AI_MIN_MARKS, "threshold": AI_SIM, "margin": AI_MARGIN,
+              **(aid[0] or {})}
         similar = None
         if visual.ENABLED and row["emb"]:
             cand = [(r, pw) for r, pw, _ in taste_rows(c) if pw > 0 and r["emb"] and r["sig"] != sig]
@@ -850,7 +933,7 @@ def explain(sig):
                            "src": f"/img/{r['sig']}" if saved else d.get("thumb"),
                            "title": d.get("title", ""), "saved": bool(saved)}
         return {"query": row["query"], "topic": topics[ti]["label"] if ti is not None else None,
-                "similar": similar, "avoided": avoided,
+                "similar": similar, "avoided": avoided, "ai": ai,
                 "up": [{"term": t, "w": round(w, 2)} for t, w in up],
                 "down": [{"term": t, "w": round(w, 2)} for t, w in down]}
 
@@ -905,6 +988,7 @@ def collection_feed(cid, page=0):
                 continue
             dedup.add(p["sig"], p, r and r["phash"], r and r["emb"])
             out.append(p)
+        out = ai_drop(c, out, info)
         if not out:
             return []
         tag_s = [len(features(p)[0] & qset) for p in out]
@@ -930,7 +1014,7 @@ def collection_feed(cid, page=0):
 def _rows_for(c, pins):
     out = {}
     for p in pins:
-        r = c.execute("SELECT status, emb, phash FROM pins WHERE sig=?", (p["sig"],)).fetchone()
+        r = c.execute("SELECT status, emb, phash, ai FROM pins WHERE sig=?", (p["sig"],)).fetchone()
         out[p["sig"]] = r
     return out
 
@@ -987,7 +1071,7 @@ def search_feed(query, page=0):
                 out.append(p)
             return out
 
-        personal, base = clean(personal), clean(base)
+        personal, base = ai_drop(c, clean(personal), info), ai_drop(c, clean(base), info)
         if personal:
             sc = taste_scores(c, [(p, info[p["sig"]]["emb"]) for p in personal], weights, jitter=0.05, ignore=qwords)
             # Cada tema em ordem de gosto; os temas se intercalam, o mais forte aparecendo mais vezes no topo.
@@ -1012,8 +1096,9 @@ def search_feed(query, page=0):
 
 def decorate(c, pins):
     for p in pins:
-        r = c.execute("SELECT status FROM pins WHERE sig=?", (p["sig"],)).fetchone()
+        r = c.execute("SELECT status, ai FROM pins WHERE sig=?", (p["sig"],)).fetchone()
         p["status"] = r["status"] if r else ""
+        p["ai"] = (r["ai"] or 0) == 1 if r else False
         files = c.execute("SELECT collection_id, file FROM saves WHERE sig=?", (p["sig"],)).fetchall()
         p["saved_in"] = [x["collection_id"] for x in files]
         p["local_video"] = any(x["file"].lower().endswith(VIDEO_EXT) for x in files)
@@ -1351,12 +1436,15 @@ class Handler(BaseHTTPRequestHandler):
                                sorted(((t, v) for t, v in merged.items() if v < 0), key=lambda x: x[1])[:12]]
                         muted = sorted(muted_terms(c))
                         groups = [{"phrases": t["phrases"], "size": t["size"]} for t in visual_topics(c)]
+                        aic = {"marked": c.execute("SELECT COUNT(*) FROM pins WHERE ai=1").fetchone()[0],
+                               "hidden": c.execute("SELECT COUNT(*) FROM pins WHERE ai=2").fetchone()[0],
+                               "need": AI_MIN_MARKS}
                         emb = c.execute("SELECT COUNT(*) FROM pins WHERE length(emb)>0").fetchone()[0]
                         pos, _, neg = taste_vectors(c) if visual.ENABLED else ([], [], [])
                         vis = {"enabled": visual.ENABLED, "error": visual.ERROR, "embedded": emb,
                                "pos": len(pos), "neg": len(neg)}
                         return self.send(200, {"top": top, "low": low, "muted": muted, "groups": groups,
-                                               "half_life": HALF_LIFE_DAYS, "visual": vis, "rede": net.status()})
+                                               "half_life": HALF_LIFE_DAYS, "ai": aic, "visual": vis, "rede": net.status()})
             else:
                 b = self.body()
                 if path == "/api/action":
@@ -1394,6 +1482,13 @@ class Handler(BaseHTTPRequestHandler):
                     with db_lock, db() as c:
                         c.execute("DELETE FROM interests WHERE topic=?", (b["topic"],))
                     return self.send(200, {"ok": True})
+                if path == "/api/ai":
+                    with db_lock, db() as c:
+                        if not get_pin(c, b["sig"]):
+                            raise KeyError("pin desconhecido")
+                        c.execute("UPDATE pins SET ai=?, shown=1 WHERE sig=?", (1 if b.get("on", True) else 0, b["sig"]))
+                    taste_changed()
+                    return self.send(200, {"ok": True, "ai": bool(b.get("on", True))})
                 if path == "/api/terms/mute":
                     t = b["term"].strip().lower()[:120]
                     if t:

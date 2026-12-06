@@ -77,6 +77,7 @@ function card(p, opts) {
         <div class="row bottom">
           <button data-act="like" title="Mostrar mais disso">👍<span class="lbl"> Mais</span></button>
           <button data-act="dislike" title="Mostrar menos disso">👎<span class="lbl"> Menos</span></button>
+          ${opts.local ? "" : `<button data-act="ai" title="É conteúdo de IA: esconde e aprende a esconder parecidos">🤖<span class="lbl"> É IA</span></button>`}
         </div>
       </div>
     </div>
@@ -137,6 +138,8 @@ async function onCardClick(e, el, p, opts) {
     await setStatus(p, "dislike");
     if (p.status === "disliked" && !opts.local) dismiss(el, p);
   }
+  if (act === "ai" && await setAI(p, true))
+    dismiss(el, p, "Marcado como IA. Vou esconder imagens quase iguais a essa.", () => setAI(p, false));
   if (act === "remove") {
     await api("/api/unsave", { sig: p.sig, collection_id: opts.collectionId });
     el.classList.add("gone"); setTimeout(() => el.remove(), 250);
@@ -151,13 +154,18 @@ async function setStatus(p, action) {
   } catch (err) { toast(err.message); }
 }
 
-function dismiss(el, p) {
+async function setAI(p, on) {
+  try { await api("/api/ai", { sig: p.sig, on }); p.ai = on; return true; }
+  catch (err) { toast(err.message); return false; }
+}
+
+function dismiss(el, p, msg = "Beleza, vou mostrar menos coisas assim.", undo = () => setStatus(p, "clear")) {
   const wrap = $(".imgwrap", el); const h = wrap.offsetHeight;
   const box = document.createElement("div");
   box.className = "dismissed"; box.style.minHeight = Math.min(h, 160) + "px";
-  box.innerHTML = `Beleza, vou mostrar menos coisas assim.<br><button>Desfazer</button>`;
+  box.innerHTML = `${esc(msg)}<br><button>Desfazer</button>`;
   $("button", box).onclick = async ev => {
-    ev.stopPropagation(); await setStatus(p, "clear"); box.replaceWith(wrap);
+    ev.stopPropagation(); await undo(); box.replaceWith(wrap);
   };
   wrap.replaceWith(box);
 }
@@ -224,6 +232,7 @@ function openPin(p, opts = {}) {
         <button class="primary" data-act="save">${opts.local ? "Salvar em…" : "Salvar"}</button>
         <button data-a="like">👍 Mais</button><button data-a="dislike">👎 Menos</button>
         <button data-a="similar">Buscar parecidos</button>
+        <button data-a="ai" title="É conteúdo de IA: esconde parecidos">🤖 É IA</button>
         <button data-a="why">Por que estou vendo isso?</button>
       </div>
       <div class="why hidden"></div>
@@ -250,6 +259,8 @@ function openPin(p, opts = {}) {
   const sync = () => {
     $('[data-a="like"]', m).classList.toggle("primary", p.status === "liked");
     $('[data-a="dislike"]', m).classList.toggle("primary", p.status === "disliked");
+    const ai = $('[data-a="ai"]', m);
+    ai.classList.toggle("primary", !!p.ai); ai.textContent = p.ai ? "🤖 Marcado como IA" : "🤖 É IA";
   };
   sync();
   m.onclick = async e => {
@@ -260,6 +271,15 @@ function openPin(p, opts = {}) {
     if (b.dataset.act === "save") return savePopover(b, p, opts.collectionId);
     if (b.dataset.a === "similar") { closeModal(); return go("/?q=" + encodeURIComponent(similar)); }
     if (b.dataset.a === "why") return showWhy($(".why", m), p);
+    if (b.dataset.a === "ai") {
+      if (await setAI(p, !p.ai)) {
+        sync();
+        if (p.ai) { toast("Marcado como IA", async () => { await setAI(p, false); sync(); });
+          document.querySelectorAll(`.card[data-sig="${p.sig}"]`).forEach(el => !opts.local && dismiss(el, p,
+            "Marcado como IA. Vou esconder imagens quase iguais a essa.", () => setAI(p, false))); }
+      }
+      return;
+    }
     if (b.dataset.mute) return muteTerm(b.dataset.mute, b.closest(".wterm"));
     if (b.dataset.a) { await setStatus(p, b.dataset.a); sync(); }
   };
@@ -271,6 +291,17 @@ async function muteTerm(term, el) {
     if (el) el.remove();
     toast(`Tag “${term}” apagada do seu gosto`, async () => { await api("/api/terms/unmute", { term }); });
   } catch (err) { toast(err.message); }
+}
+
+function aiLine(ai) {
+  if (!ai) return "";
+  if (ai.flag) return `<div class="neg-note">Filtro de IA: <b>${esc(ai.flag)}</b> (seria escondido)</div>`;
+  if (ai.marks < ai.need) return `<div class="muted">Filtro de IA visual: ainda aprendendo (${ai.marks}/${ai.need} pins marcados “É IA”)</div>`;
+  if (ai.ai_sim == null) return `<div class="muted">Filtro de IA: sem vetor visual pra esse pin ainda</div>`;
+  const close = ai.ai_sim >= ai.threshold - 0.05;
+  return `<div class="${close ? "neg-note" : "muted"}">Filtro de IA: semelhança com o que você marcou ${Math.round(ai.ai_sim * 100)}%
+    (esconde a partir de ${Math.round(ai.threshold * 100)}% e se for mais parecido com IA do que com seus favoritos, ${Math.round(ai.real_sim * 100)}%)
+    ${close ? "— passou raspando" : ""}</div>`;
 }
 
 async function showWhy(box, p) {
@@ -290,6 +321,7 @@ async function showWhy(box, p) {
       : `<div class="muted">Ainda sem comparação visual pra esse pin.</div>`}
     ${w.topic ? `<div>Tema do seu feed: <b>${esc(w.topic)}</b></div>` : `<div>Fora dos seus temas (exploração)</div>`}
     ${w.query ? `<div class="muted">Veio da busca “${esc(w.query)}”</div>` : ""}
+    ${aiLine(w.ai)}
     ${w.avoided.length ? `<div class="neg-note">Tem tema que você marcou pra mostrar menos: <b>${w.avoided.map(esc).join(", ")}</b></div>` : ""}
     ${w.up.length ? `<div class="muted">Tags que puxaram pra cima (× apaga do seu gosto):</div><div class="wterms">${terms(w.up, "up")}</div>` : ""}
     ${w.down.length ? `<div class="muted">Tags que puxaram pra baixo:</div><div class="wterms">${terms(w.down, "down")}</div>` : ""}`;
@@ -492,6 +524,10 @@ async function profileModal() {
     O que você fez há ${p.half_life} dias vale metade (o gosto muda); nunca menos que 20%.
     Tag sem sentido? Clique no × pra apagar ela do seu gosto.</p>
     ${visualBox(p.visual)}
+    <p><b>Filtro de IA</b><br><span class="muted">O Pinterest só filtra IA pra quem está logado, então o PinLocal filtra sozinho:
+      esconde pins com “midjourney”, “ai-generated”, “gerada com IA” e parecidos no texto, e aprende pelo visual com o
+      que você marca 🤖 “É IA” (${p.ai.marked} marcados${p.ai.marked < p.ai.need ? `, o visual começa com ${p.ai.need}` : ""}).
+      ${p.ai.hidden} pins escondidos até agora.</span></p>
     ${groups ? `<h3>Grupos de imagens parecidas</h3><p class="muted">Suas fotos curtidas/salvas agrupadas pelo visual.
       Cada grupo vira buscas pelas tags que as fotos dele têm em comum.</p>${groups}` : ""}
     <h3>Tags que você curte</h3>${rows(p.top.filter(t => t.w > 0))}
