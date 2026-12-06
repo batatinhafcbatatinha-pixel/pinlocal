@@ -430,7 +430,7 @@ function visualBox(v) {
   const ready = v.pos >= 2;
   return `<p><b>Aprendizado pela imagem: ${ready ? "ativo" : "aguardando"}</b><br>
     <span class="muted">${v.pos} imagens que você curtiu/salvou e ${v.neg} rejeitadas já foram analisadas
-    (${v.embedded} no total). ${ready ? "O feed prioriza imagens que se parecem visualmente com as suas favoritas (65%) e usa as tags como apoio (35%)."
+    (${v.embedded} no total). ${ready ? "O feed prioriza imagens que se parecem visualmente com as suas favoritas (80%) e usa as tags como apoio (20%). Uma tag só vira tema ou busca se aparecer em 3+ pins que você curtiu/salvou."
       : "Curta ou salve pelo menos 2 imagens pra o visual começar a contar."}</span></p>`;
 }
 

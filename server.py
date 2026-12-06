@@ -149,8 +149,8 @@ def taste_topics(c, weights=None):
         cands.append((t, 3.0 + max(weights.get("p:" + t, 0), 0)))
         seen.add(t)
     for r in c.execute("SELECT term, weight FROM terms WHERE term LIKE 'p:%' AND weight > 0 "
-                       "ORDER BY weight DESC LIMIT 40"):
-        if r["term"][2:] not in seen and not label_avoided(r["term"][2:], avoids):
+                       "ORDER BY weight DESC LIMIT 80"):
+        if r["term"][2:] not in seen and not label_avoided(r["term"][2:], avoids) and supported(c, r["term"]):
             cands.append((r["term"][2:], r["weight"]))
     cands.sort(key=lambda x: -x[1])
     topics = []
@@ -168,6 +168,37 @@ def taste_topics(c, weights=None):
             topics.append({"label": label, "phrases": [label], "words": set(ws), "weight": w})
     topics.sort(key=lambda t: -t["weight"])
     return topics
+
+
+# ------------------------------------------- tag só conta se se repetir
+# O Pinterest às vezes põe tag sem sentido numa foto ("o diabo veste prada" numa foto da Scarlett).
+# Uma tag só vira tema/busca automática se aparecer em MIN_SUPPORT pins diferentes que você curtiu
+# ou salvou; tag de uma foto só fica valendo apenas na nota (que é 80% visual mesmo).
+MIN_SUPPORT = 3
+_support = {"t": 0, "n": -1, "p": {}, "w": {}}
+
+
+def support(c):
+    """{'p': {tag: nº de pins}, 'w': {palavra: nº de pins}} dos pins curtidos/salvos (cache de 60 s)."""
+    n = c.execute("SELECT (SELECT COUNT(*) FROM pins WHERE status='liked') + (SELECT COUNT(*) FROM saves)").fetchone()[0]
+    if n == _support["n"] and time.time() - _support["t"] < 60:
+        return _support
+    ps, ws = {}, {}
+    for r in c.execute("SELECT data FROM pins WHERE status='liked' "
+                       "OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)"):
+        phrases, words = features(json.loads(r["data"]))
+        for p in phrases:
+            ps[p] = ps.get(p, 0) + 1
+        for w in words:
+            ws[w] = ws.get(w, 0) + 1
+    _support.update(t=time.time(), n=n, p=ps, w=ws)
+    return _support
+
+
+def supported(c, term):
+    """term no formato da tabela terms ('p:tag' / 'w:palavra')."""
+    sp = support(c)
+    return sp["p" if term.startswith("p:") else "w"].get(term[2:], 0) >= MIN_SUPPORT
 
 
 # ------------------------------------------------ temas "mostrar menos"
@@ -240,10 +271,11 @@ def related_queries(c, topics, exhausted):
     aw = set().union(*(ws for _, ws in avoids)) if avoids else set()
     out = [r["term"][2:] for r in c.execute(
         "SELECT term FROM terms WHERE term LIKE 'p:%' AND weight > 0 ORDER BY weight DESC LIMIT 80")
-        if not (content_words(r["term"][2:]) & tw) and not label_avoided(r["term"][2:], avoids)]
+        if not (content_words(r["term"][2:]) & tw) and not label_avoided(r["term"][2:], avoids)
+        and supported(c, r["term"])]
     top_words = [r["term"][2:] for r in c.execute(
-        "SELECT term FROM terms WHERE term LIKE 'w:%' AND weight > 0 ORDER BY weight DESC LIMIT 12")
-        if r["term"][2:] not in GENERIC and r["term"][2:] not in aw]
+        "SELECT term FROM terms WHERE term LIKE 'w:%' AND weight > 0 ORDER BY weight DESC LIMIT 30")
+        if r["term"][2:] not in GENERIC and r["term"][2:] not in aw and supported(c, r["term"])][:12]
     if len(top_words) >= 2:
         out.append(" ".join(random.sample(top_words, 2)))
     return [q for q in out if q not in exhausted]
@@ -504,6 +536,10 @@ def taste_vectors(c):
             np.array(neg, np.float32).reshape(-1, visual.DIM))
 
 
+W_VISUAL = 0.8      # peso da imagem na nota (o resto é das tags)
+VIS_RESCUE = 0.75   # a partir desse rank visual, tags negativas não escondem o pin
+
+
 def rank01(values):
     order = sorted(range(len(values)), key=lambda i: values[i])
     r = [0.0] * len(values)
@@ -557,8 +593,10 @@ def _taste_scores(c, cands, weights, jitter):
             if negmax[j] > 0.9:             # quase igual a algo que você rejeitou
                 vis_rank[i] = -1
     tr = rank01(tag_s)
-    # O visual pesa mais que as tags; um pouco de aleatoriedade pra variar o feed.
-    return ([-1 if tag_s[i] < -1.0 else 0.65 * vis_rank[i] + 0.35 * tr[i] + random.uniform(0, jitter)
+    # O visual pesa bem mais que as tags (o Pinterest erra muita tag); um pouco de aleatoriedade pra variar.
+    # Tags muito negativas só cortam o pin se a imagem também não parecer com o que você curte.
+    return ([-1 if tag_s[i] < -1.0 and vis_rank[i] < VIS_RESCUE
+             else W_VISUAL * vis_rank[i] + (1 - W_VISUAL) * tr[i] + random.uniform(0, jitter)
              for i in range(len(cands))], vis_rank)
 
 
