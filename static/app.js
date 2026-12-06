@@ -177,8 +177,7 @@ document.addEventListener("click", e => { if (!e.target.closest("#popover") && !
 async function savePopover(anchor, p, excludeId) {
   const pop = $("#popover");
   await loadCollections();
-  const last = Number(localStorage.lastCollection || 0);
-  const ordered = collections.filter(c => c.id !== excludeId).sort((a, b) => (b.id === last) - (a.id === last));
+  const ordered = collections.filter(c => c.id !== excludeId);   // já vem: onde salvou por último primeiro
   pop.innerHTML = `<h4>Salvar em</h4>
     <div class="list">${ordered.map(c => `
       <div class="item" data-id="${c.id}"><span>${esc(c.name)}</span>

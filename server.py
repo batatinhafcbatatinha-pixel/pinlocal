@@ -1159,7 +1159,9 @@ def coll_path(name):
 def list_collections():
     with db_lock, db() as c:
         out = []
-        for r in c.execute("SELECT id, name FROM collections ORDER BY created DESC"):
+        # Onde você salvou algo por último vem primeiro (coleção vazia: pela data de criação).
+        for r in c.execute("SELECT id, name FROM collections ORDER BY "
+                           "COALESCE((SELECT MAX(saved_at) FROM saves s WHERE s.collection_id=collections.id), created) DESC"):
             saves = c.execute("SELECT sig FROM saves WHERE collection_id=? ORDER BY saved_at DESC",
                               (r["id"],)).fetchall()
             out.append({"id": r["id"], "name": r["name"], "count": len(saves),
