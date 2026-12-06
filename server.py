@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS queries (
   query TEXT PRIMARY KEY, bookmark TEXT, exhausted INTEGER DEFAULT 0, last_used REAL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS interests (topic TEXT PRIMARY KEY, added REAL);
+CREATE TABLE IF NOT EXISTS avoid (topic TEXT PRIMARY KEY, added REAL);   -- temas "mostrar menos"
 CREATE TABLE IF NOT EXISTS collections (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, created REAL);
 CREATE TABLE IF NOT EXISTS saves (
   sig TEXT, collection_id INTEGER, file TEXT, saved_at REAL, PRIMARY KEY (sig, collection_id)
@@ -141,6 +142,7 @@ def content_words(text):
 def taste_topics(c, weights=None):
     """Lista de temas [{label, phrases, words, weight}], do mais forte pro mais fraco."""
     weights = load_weights(c) if weights is None else weights
+    avoids = avoid_list(c)
     cands, seen = [], set()
     for r in c.execute("SELECT topic FROM interests ORDER BY added"):
         t = r["topic"]
@@ -148,7 +150,7 @@ def taste_topics(c, weights=None):
         seen.add(t)
     for r in c.execute("SELECT term, weight FROM terms WHERE term LIKE 'p:%' AND weight > 0 "
                        "ORDER BY weight DESC LIMIT 40"):
-        if r["term"][2:] not in seen:
+        if r["term"][2:] not in seen and not label_avoided(r["term"][2:], avoids):
             cands.append((r["term"][2:], r["weight"]))
     cands.sort(key=lambda x: -x[1])
     topics = []
@@ -166,6 +168,39 @@ def taste_topics(c, weights=None):
             topics.append({"label": label, "phrases": [label], "words": set(ws), "weight": w})
     topics.sort(key=lambda t: -t["weight"])
     return topics
+
+
+# ------------------------------------------------ temas "mostrar menos"
+# Não somem do feed: o pin que bate com um deles só desce na ordem. Se ele também combina com um
+# tema que você quer (ou com seu gosto visual), desce bem menos.
+AVOID_ALONE = 0.35       # multiplica a nota do pin que só tem o tema indesejado
+AVOID_MIXED = 0.75       # ... que tem o tema indesejado junto com um tema/visual que você quer
+AVOID_VISUAL = 0.85      # a partir desse rank visual conta como "combina com seu gosto"
+
+
+def avoid_list(c, ignore=frozenset()):
+    """[(tema, palavras)] dos temas indesejados; `ignore` = palavras buscadas (busca explícita vence)."""
+    out = []
+    for r in c.execute("SELECT topic FROM avoid ORDER BY added"):
+        t = r["topic"]
+        ws = content_words(t) or set(re.findall(r"[a-zà-ÿ0-9]{2,}", t))
+        if ws and not (ws & ignore):
+            out.append((t, ws))
+    return out
+
+
+def hits_avoid(phrases, words, avoids):
+    """Palavras dos temas indesejados que esse pin tem (vazio = não bate com nenhum)."""
+    hit = set()
+    for t, ws in avoids:
+        if t in phrases or ws <= words:
+            hit |= ws
+    return hit
+
+
+def label_avoided(label, avoids):
+    lw = content_words(label) or set(re.findall(r"[a-zà-ÿ0-9]{2,}", label.lower()))
+    return any(ws <= lw for _, ws in avoids)
 
 
 def match_topic(words, topics, qwords=frozenset()):
@@ -201,12 +236,14 @@ def related_queries(c, topics, exhausted):
     """Buscas de exploração: tags que você curtiu um pouco mas que não são dos seus temas,
     ou misturas de duas palavras fortes."""
     tw = set().union(*(t["words"] for t in topics)) if topics else set()
+    avoids = avoid_list(c)
+    aw = set().union(*(ws for _, ws in avoids)) if avoids else set()
     out = [r["term"][2:] for r in c.execute(
         "SELECT term FROM terms WHERE term LIKE 'p:%' AND weight > 0 ORDER BY weight DESC LIMIT 80")
-        if not (content_words(r["term"][2:]) & tw)]
+        if not (content_words(r["term"][2:]) & tw) and not label_avoided(r["term"][2:], avoids)]
     top_words = [r["term"][2:] for r in c.execute(
         "SELECT term FROM terms WHERE term LIKE 'w:%' AND weight > 0 ORDER BY weight DESC LIMIT 12")
-        if r["term"][2:] not in GENERIC]
+        if r["term"][2:] not in GENERIC and r["term"][2:] not in aw]
     if len(top_words) >= 2:
         out.append(" ".join(random.sample(top_words, 2)))
     return [q for q in out if q not in exhausted]
@@ -475,9 +512,34 @@ def rank01(values):
     return r
 
 
-def taste_scores(c, cands, weights, jitter=0.12):
+def taste_scores(c, cands, weights, jitter=0.12, ignore=frozenset()):
     """cands: lista de (pin, emb). Nota de 'quanto combina com você' (tags + visual), já com um pouco de
-    aleatoriedade. Valores < -0.3 = parecido demais com algo que você rejeitou."""
+    aleatoriedade. Valores < -0.3 = parecido demais com algo que você rejeitou.
+    `ignore`: palavras buscadas, que não contam como tema indesejado."""
+    vis_rank = None
+    final = _taste_scores(c, cands, weights, jitter)
+    if isinstance(final, tuple):
+        final, vis_rank = final
+    avoids = avoid_list(c, ignore)
+    if not avoids:
+        return final
+    topics = taste_topics(c, weights)
+    for i, (p, _) in enumerate(cands):
+        if final[i] <= -1:
+            continue
+        phrases, words = features(p)
+        hit = hits_avoid(phrases, words, avoids)
+        if not hit:
+            continue
+        wanted = match_topic(words - hit, topics) is not None or (vis_rank and vis_rank[i] >= AVOID_VISUAL)
+        if final[i] > 0:
+            final[i] *= AVOID_MIXED if wanted else AVOID_ALONE
+        else:   # nota zero/negativa: desce um pouco, mas sem cair no corte de -0.3 (não some)
+            final[i] = max(final[i] - (0.05 if wanted else 0.2), min(final[i], -0.29))
+    return final
+
+
+def _taste_scores(c, cands, weights, jitter):
     tag_s = [score(p, weights) for p, _ in cands]
     pos = neg = None
     if visual.ENABLED and cands:
@@ -496,8 +558,8 @@ def taste_scores(c, cands, weights, jitter=0.12):
                 vis_rank[i] = -1
     tr = rank01(tag_s)
     # O visual pesa mais que as tags; um pouco de aleatoriedade pra variar o feed.
-    return [-1 if tag_s[i] < -1.0 else 0.65 * vis_rank[i] + 0.35 * tr[i] + random.uniform(0, jitter)
-            for i in range(len(cands))]
+    return ([-1 if tag_s[i] < -1.0 else 0.65 * vis_rank[i] + 0.35 * tr[i] + random.uniform(0, jitter)
+             for i in range(len(cands))], vis_rank)
 
 
 def interleave(groups):
@@ -647,7 +709,7 @@ def search_feed(query, page=0):
 
         personal, base = clean(personal), clean(base)
         if personal:
-            sc = taste_scores(c, [(p, info[p["sig"]]["emb"]) for p in personal], weights, jitter=0.05)
+            sc = taste_scores(c, [(p, info[p["sig"]]["emb"]) for p in personal], weights, jitter=0.05, ignore=qwords)
             # Cada tema em ordem de gosto; os temas se intercalam, o mais forte aparecendo mais vezes no topo.
             groups = {}
             for i in sorted(range(len(personal)), key=lambda i: -sc[i]):
@@ -658,7 +720,7 @@ def search_feed(query, page=0):
             personal = [p for _, p in sorted(keyed, key=lambda x: x[0])]
         if base:
             # Mantém a relevância da busca (posição original) e usa o gosto como desempate.
-            sc = taste_scores(c, [(p, info[p["sig"]]["emb"]) for p in base], weights, jitter=0.05)
+            sc = taste_scores(c, [(p, info[p["sig"]]["emb"]) for p in base], weights, jitter=0.05, ignore=qwords)
             pr = [1 - i / max(1, len(base) - 1) for i in range(len(base))]
             key = [0.6 * pr[i] + 0.4 * max(sc[i], 0) if sc[i] > -0.3 else -9 for i in range(len(base))]
             base = [base[i] for i in sorted(range(len(base)), key=lambda i: -key[i]) if key[i] > -9]
@@ -998,6 +1060,10 @@ class Handler(BaseHTTPRequestHandler):
                     with db_lock, db() as c:
                         return self.send(200, [r["topic"] for r in c.execute(
                             "SELECT topic FROM interests ORDER BY added")])
+                if path == "/api/avoid":
+                    with db_lock, db() as c:
+                        return self.send(200, [r["topic"] for r in c.execute(
+                            "SELECT topic FROM avoid ORDER BY added")])
                 if path == "/api/lan":
                     u = lan_url()
                     return self.send(200, {"url": u, "qr": qr_svg(u) if u else None})
@@ -1048,6 +1114,16 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/interests/remove":
                     with db_lock, db() as c:
                         c.execute("DELETE FROM interests WHERE topic=?", (b["topic"],))
+                    return self.send(200, {"ok": True})
+                if path == "/api/avoid/add":
+                    t = b["topic"].strip().lower()[:80]
+                    if t:
+                        with db_lock, db() as c:
+                            c.execute("INSERT OR IGNORE INTO avoid VALUES(?,?)", (t, time.time()))
+                    return self.send(200, {"ok": True})
+                if path == "/api/avoid/remove":
+                    with db_lock, db() as c:
+                        c.execute("DELETE FROM avoid WHERE topic=?", (b["topic"],))
                     return self.send(200, {"ok": True})
             self.send(404, {"error": "rota desconhecida"})
         except net.Blocked as e:

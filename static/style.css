@@ -32,6 +32,10 @@ input:focus { border-color: #7fc1ff; background: #fff; }
 .chip.add { padding: 0; }
 .chip.add input { background: transparent; width: 160px; padding: 6px 14px; font-size: 14px; border: 0; }
 .bar .label { color: var(--muted); font-size: 14px; margin-right: 4px; }
+.bar.neg { padding-top: 0; }
+.chip.neg { background: #e60023; color: #fff; }
+.chip.neg button { color: #fff; opacity: .8; }
+.chip.neg button:hover { opacity: 1; }
 .searchhead { padding: 4px 18px 14px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .searchhead h2 { margin: 0; font-size: 22px; }
 

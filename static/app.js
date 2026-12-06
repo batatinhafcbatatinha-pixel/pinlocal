@@ -293,31 +293,43 @@ function infinite(grid, loader) {
   return obs;
 }
 
-async function interestsBar() {
-  const list = await api("/api/interests");
+// Uma linha de temas (chips) com o campo de adicionar no início; Enter adiciona sem recarregar.
+function topicRow({ label, list, api: base, placeholder, neg, added }) {
   const bar = document.createElement("div");
-  bar.className = "bar";
-  const chip = t => `<span class="chip"><a href="/?q=${encodeURIComponent(t)}" data-nav>${esc(t)}</a>
-      <button data-rm="${esc(t)}" title="Remover tema">×</button></span>`;
-  bar.innerHTML = `<span class="label">Seus temas:</span>
-    <form class="chip add"><input type="text" placeholder="+ adicionar tema" enterkeyhint="done"></form>
+  bar.className = "bar" + (neg ? " neg" : "");
+  const chip = t => `<span class="chip${neg ? " neg" : ""}">${neg ? `<span>${esc(t)}</span>`
+      : `<a href="/?q=${encodeURIComponent(t)}" data-nav>${esc(t)}</a>`}
+      <button data-rm="${esc(t)}" title="Remover">×</button></span>`;
+  bar.innerHTML = `<span class="label">${esc(label)}</span>
+    <form class="chip add"><input type="text" placeholder="${esc(placeholder)}" enterkeyhint="done"></form>
     ${list.map(chip).join("")}`;
   bar.onclick = async e => {
     const rm = e.target.closest("[data-rm]");
-    if (rm) { await api("/api/interests/remove", { topic: rm.dataset.rm }); rm.parentElement.remove(); }
+    if (rm) { await api(base + "/remove", { topic: rm.dataset.rm }); rm.parentElement.remove(); }
   };
   $("form", bar).onsubmit = async e => {
     e.preventDefault();
     const input = $("input", bar);
     const v = input.value.trim().toLowerCase().slice(0, 80); if (!v) return;
-    try { await api("/api/interests/add", { topic: v }); } catch (err) { return toast(err.message); }
+    try { await api(base + "/add", { topic: v }); } catch (err) { return toast(err.message); }
     input.value = "";
     if (![...bar.querySelectorAll("[data-rm]")].some(b => b.dataset.rm === v)) {
       list.push(v);
       $("form", bar).insertAdjacentHTML("afterend", chip(v));
     }
-    toast(`Tema “${v}” adicionado`);
+    toast(added(v));
   };
+  return bar;
+}
+
+async function interestsBar() {
+  const [list, avoid] = await Promise.all([api("/api/interests"), api("/api/avoid")]);
+  const bar = document.createElement("div");
+  bar.append(
+    topicRow({ label: "Seus temas:", list, api: "/api/interests", placeholder: "+ adicionar tema",
+      added: v => `Tema “${v}” adicionado` }),
+    topicRow({ label: "Mostrar menos:", list: avoid, api: "/api/avoid", placeholder: "+ tema indesejado", neg: true,
+      added: v => `Vou mostrar menos “${v}”` }));
   return { bar, list };
 }
 
