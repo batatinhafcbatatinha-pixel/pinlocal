@@ -224,7 +224,9 @@ function openPin(p, opts = {}) {
         <button class="primary" data-act="save">${opts.local ? "Salvar em…" : "Salvar"}</button>
         <button data-a="like">👍 Mais</button><button data-a="dislike">👎 Menos</button>
         <button data-a="similar">Buscar parecidos</button>
+        <button data-a="why">Por que estou vendo isso?</button>
       </div>
+      <div class="why hidden"></div>
       ${p.title ? `<h2>${esc(p.title)}</h2>` : ""}
       ${p.description ? `<p>${esc(p.description)}</p>` : ""}
       ${p.alt ? `<div class="muted">${esc(p.alt)}</div>` : ""}
@@ -257,8 +259,40 @@ function openPin(p, opts = {}) {
     const b = e.target.closest("button"); if (!b) return;
     if (b.dataset.act === "save") return savePopover(b, p, opts.collectionId);
     if (b.dataset.a === "similar") { closeModal(); return go("/?q=" + encodeURIComponent(similar)); }
+    if (b.dataset.a === "why") return showWhy($(".why", m), p);
+    if (b.dataset.mute) return muteTerm(b.dataset.mute, b.closest(".wterm"));
     if (b.dataset.a) { await setStatus(p, b.dataset.a); sync(); }
   };
+}
+
+async function muteTerm(term, el) {
+  try {
+    await api("/api/terms/mute", { term });
+    if (el) el.remove();
+    toast(`Tag “${term}” apagada do seu gosto`, async () => { await api("/api/terms/unmute", { term }); });
+  } catch (err) { toast(err.message); }
+}
+
+async function showWhy(box, p) {
+  if (!box.classList.contains("hidden")) return box.classList.add("hidden");
+  box.classList.remove("hidden");
+  box.innerHTML = `<div class="muted">Analisando…</div>`;
+  let w;
+  try { w = await api(`/api/why?sig=${encodeURIComponent(p.sig)}`); }
+  catch (err) { box.innerHTML = `<div class="muted">Não deu: ${esc(err.message)}</div>`; return; }
+  const terms = (arr, cls) => arr.map(t => `<span class="wterm ${cls}">${esc(t.term)} <b>${t.w > 0 ? "+" : ""}${t.w}</b>
+      <button data-mute="${esc(t.term)}" title="Apagar essa tag do seu gosto">×</button></span>`).join("");
+  const sim = w.similar;
+  box.innerHTML = `
+    ${sim ? `<div class="wsim"><img referrerpolicy="no-referrer" src="${esc(sim.src)}" alt="">
+      <div><b>Imagem ${esc(sim.label)}</b> com uma que você ${sim.saved ? "salvou" : "curtiu"}
+      <span class="muted">(${Math.round(sim.sim * 100)}%)</span>${sim.title ? `<br><span class="muted">${esc(sim.title)}</span>` : ""}</div></div>`
+      : `<div class="muted">Ainda sem comparação visual pra esse pin.</div>`}
+    ${w.topic ? `<div>Tema do seu feed: <b>${esc(w.topic)}</b></div>` : `<div>Fora dos seus temas (exploração)</div>`}
+    ${w.query ? `<div class="muted">Veio da busca “${esc(w.query)}”</div>` : ""}
+    ${w.avoided.length ? `<div class="neg-note">Tem tema que você marcou pra mostrar menos: <b>${w.avoided.map(esc).join(", ")}</b></div>` : ""}
+    ${w.up.length ? `<div class="muted">Tags que puxaram pra cima (× apaga do seu gosto):</div><div class="wterms">${terms(w.up, "up")}</div>` : ""}
+    ${w.down.length ? `<div class="muted">Tags que puxaram pra baixo:</div><div class="wterms">${terms(w.down, "down")}</div>` : ""}`;
 }
 
 // ------------------------------------------------------------ páginas
@@ -337,10 +371,18 @@ const STARTERS = ["minimalist poster design", "brand identity", "ui design", "in
   "typography", "packaging design", "color palette", "photography lighting", "editorial layout"];
 
 async function feedPage() {
-  const q = new URLSearchParams(location.search).get("q");
+  const params = new URLSearchParams(location.search);
+  const q = params.get("q"), col = Number(params.get("col")) || 0;
   $("#searchInput").value = q || "";
   app.innerHTML = "";
-  if (q) {
+  if (col) {
+    const c = (await loadCollections()).find(x => x.id === col);
+    const head = document.createElement("div");
+    head.className = "searchhead";
+    head.innerHTML = `<h2>Mais como “${esc(c ? c.name : "coleção")}”</h2>
+      <a href="/colecao?id=${col}" data-nav><button>← Voltar pra coleção</button></a>`;
+    app.append(head);
+  } else if (q) {
     const list = await api("/api/interests");
     const head = document.createElement("div");
     head.className = "searchhead";
@@ -377,7 +419,8 @@ async function feedPage() {
   gridEl.className = "grid"; app.append(gridEl);
   const grid = new Grid(gridEl);
   let page = 0;   // página 0 da busca = resultados combinados com seu gosto primeiro
-  const url = () => q ? `/api/feed?q=${encodeURIComponent(q)}&page=${page++}` : "/api/feed?n=30";
+  const url = () => col ? `/api/feed?col=${col}&page=${page++}`
+    : q ? `/api/feed?q=${encodeURIComponent(q)}&page=${page++}` : "/api/feed?n=30";
   current = { grid, observer: infinite(grid, () => api(url())) };
 }
 
@@ -401,12 +444,14 @@ async function collectionPage() {
   app.innerHTML = `<div class="collhead"><h1>${esc(data.name)}</h1>
     <div class="muted">${data.pins.length} ${data.pins.length === 1 ? "pin" : "pins"}${isLocal() ? " · imagens salvas em data/colecoes/" : ""}</div>
     <div class="actions">
+      <button class="primary" data-a="more" title="Feed com coisas parecidas com essa coleção">Mais disso</button>
       ${isLocal() ? `<button data-a="open">Abrir pasta</button>` : ""}<button data-a="rename">Renomear</button>
       <button class="danger" data-a="delete">Excluir</button>
       <a href="/colecoes" data-nav><button>← Coleções</button></a></div></div>`;
   $(".actions", app).onclick = async e => {
     const a = e.target.closest("[data-a]")?.dataset.a;
     try {
+      if (a === "more") return go(`/?col=${id}`);
       if (a === "open") await api("/api/collections/open", { id });
       if (a === "rename") {
         const name = prompt("Novo nome:", data.name);
@@ -437,17 +482,31 @@ function visualBox(v) {
 async function profileModal() {
   const p = await api("/api/profile");
   const m = $("#modal");
-  const rows = arr => arr.map(t => `<div class="term"><span>${esc(t.term)}</span><b>${t.w > 0 ? "+" : ""}${t.w}</b></div>`).join("")
+  const rows = arr => arr.map(t => `<div class="term"><span>${esc(t.term)}</span>
+      <span><b>${t.w > 0 ? "+" : ""}${t.w}</b><button class="ghost" data-mute="${esc(t.term)}" title="Apagar essa tag do seu gosto">×</button></span></div>`).join("")
     || `<div class="muted">Nada ainda</div>`;
+  const groups = (p.groups || []).map(g => `<div class="term"><span>${g.phrases.map(esc).join(" · ")}</span>
+      <span class="muted">${g.size} fotos</span></div>`).join("");
   m.innerHTML = `<div class="profile"><button class="ghost" data-x style="float:right;margin:-6px -6px 0 0">✕</button><h2>O que o algoritmo aprendeu</h2>
     <p class="muted">Além do visual, conta as tags das imagens que você curtiu (+1), salvou (+2) ou marcou como "mostrar menos" (−1,5).
-    O feed busca pelas tags com mais peso e ordena os resultados por elas.</p>
+    O que você fez há ${p.half_life} dias vale metade (o gosto muda); nunca menos que 20%.
+    Tag sem sentido? Clique no × pra apagar ela do seu gosto.</p>
     ${visualBox(p.visual)}
+    ${groups ? `<h3>Grupos de imagens parecidas</h3><p class="muted">Suas fotos curtidas/salvas agrupadas pelo visual.
+      Cada grupo vira buscas pelas tags que as fotos dele têm em comum.</p>${groups}` : ""}
     <h3>Tags que você curte</h3>${rows(p.top.filter(t => t.w > 0))}
     <h3>Mostrar menos</h3>${rows(p.low)}
+    ${p.muted.length ? `<h3>Tags apagadas</h3><div class="wterms">${p.muted.map(t =>
+      `<span class="wterm">${esc(t)} <button data-unmute="${esc(t)}" title="Voltar a contar">↺</button></span>`).join("")}</div>` : ""}
     <p><button data-x>Fechar</button></p></div>`;
   m.classList.remove("hidden");
-  m.onclick = e => { if (e.target.id === "modal" || e.target.closest("[data-x]")) closeModal(); };
+  m.onclick = async e => {
+    if (e.target.id === "modal" || e.target.closest("[data-x]")) return closeModal();
+    const mu = e.target.closest("[data-mute]");
+    if (mu) { await api("/api/terms/mute", { term: mu.dataset.mute }); return profileModal(); }
+    const un = e.target.closest("[data-unmute]");
+    if (un) { await api("/api/terms/unmute", { term: un.dataset.unmute }); return profileModal(); }
+  };
 }
 
 // ------------------------------------------------------------ roteamento

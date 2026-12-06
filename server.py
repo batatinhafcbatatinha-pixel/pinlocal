@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS queries (
 );
 CREATE TABLE IF NOT EXISTS interests (topic TEXT PRIMARY KEY, added REAL);
 CREATE TABLE IF NOT EXISTS avoid (topic TEXT PRIMARY KEY, added REAL);   -- temas "mostrar menos"
+CREATE TABLE IF NOT EXISTS muted (term TEXT PRIMARY KEY);                 -- tags aprendidas que você apagou
 CREATE TABLE IF NOT EXISTS collections (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, created REAL);
 CREATE TABLE IF NOT EXISTS saves (
   sig TEXT, collection_id INTEGER, file TEXT, saved_at REAL, PRIMARY KEY (sig, collection_id)
@@ -73,10 +74,15 @@ with db() as _c:
         _c.execute("ALTER TABLE pins ADD COLUMN emb BLOB")   # vetor visual (CLIP); b'' = falhou
     if "phash" not in _cols:
         _c.execute("ALTER TABLE pins ADD COLUMN phash TEXT")  # hash perceptual (duplicatas); '' = falhou
+    if "status_at" not in _cols:
+        _c.execute("ALTER TABLE pins ADD COLUMN status_at REAL")  # quando curtiu/rejeitou (antigos: usa 'added')
+    _c.execute("CREATE INDEX IF NOT EXISTS pins_status ON pins(status, status_at)")
+    _c.execute("CREATE INDEX IF NOT EXISTS saves_time ON saves(saved_at)")
 
 # ---------------------------------------------------------- "algoritmo"
 # Cada pin vem com "visual_annotation" (tags que o próprio Pinterest gera pra imagem).
-# Curtir/salvar soma peso às tags e palavras do pin; "mostrar menos" subtrai.
+# Curtir/salvar soma peso às tags e palavras do pin; "mostrar menos" subtrai. O que você fez há
+# mais tempo vale menos (o gosto muda), e tags que você apagou no "Meu gosto" não contam.
 # O feed busca no Pinterest usando as tags de maior peso + seus temas,
 # e ordena os candidatos pela soma dos pesos das tags deles.
 
@@ -98,19 +104,81 @@ def features(pin):
     return phrases, words
 
 
-def bump(c, pin, delta):
-    phrases, words = features(pin)
-    for p in phrases:
-        c.execute("INSERT INTO terms(term,weight) VALUES(?,?) ON CONFLICT(term) DO UPDATE SET weight=weight+?",
-                  ("p:" + p, delta, delta))
-    for w in words:
-        d = delta * WORD_FACTOR
-        c.execute("INSERT INTO terms(term,weight) VALUES(?,?) ON CONFLICT(term) DO UPDATE SET weight=weight+?",
-                  ("w:" + w, d, d))
+HALF_LIFE_DAYS = 90     # curtida/salvo de 90 dias atrás vale metade...
+MIN_DECAY = 0.2         # ... mas nunca menos que 20%
+_wcache = {"key": None, "t": 0.0, "w": {}}
+
+
+def decay(ts, now=None):
+    if not ts:
+        return 1.0
+    age = max(0.0, ((now or time.time()) - ts) / 86400)
+    return max(MIN_DECAY, 0.5 ** (age / HALF_LIFE_DAYS))
+
+
+def muted_terms(c):
+    return {r["term"] for r in c.execute("SELECT term FROM muted")}
+
+
+_tkey = {"t": 0.0, "k": None}
+
+
+def taste_changed():
+    _tkey["t"] = 0.0
+
+
+def _taste_key(c):
+    """Muda sempre que você curte, rejeita, salva, remove ou apaga uma tag (cache de 2 s;
+    quem muda algo chama taste_changed())."""
+    if time.time() - _tkey["t"] < 2:
+        return _tkey["k"]
+    _tkey.update(t=time.time(), k=_taste_key_now(c))
+    return _tkey["k"]
+
+
+def _taste_key_now(c):
+    return tuple(c.execute(
+        "SELECT (SELECT COUNT(*) FROM pins WHERE status!=''), (SELECT MAX(status_at) FROM pins), "
+        "(SELECT COUNT(*) FROM saves), (SELECT MAX(saved_at) FROM saves), "
+        "(SELECT COUNT(*) FROM muted), (SELECT group_concat(term) FROM muted)").fetchone())
+
+
+def taste_rows(c):
+    """Pins que você curtiu/salvou/rejeitou, com o peso de cada um já com o decaimento."""
+    now, out = time.time(), []
+    for r in c.execute("SELECT sig, data, emb, status, COALESCE(status_at, added) AS st, "
+                       "(SELECT MIN(saved_at) FROM saves s WHERE s.sig=pins.sig) AS sv FROM pins "
+                       "WHERE status!='' OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)"):
+        pos = (W_LIKE * decay(r["st"], now) if r["status"] == "liked" else 0.0) \
+            + (W_SAVE * decay(r["sv"], now) if r["sv"] else 0.0)
+        neg = W_DISLIKE * decay(r["st"], now) if r["status"] == "disliked" else 0.0
+        out.append((r, pos, neg))
+    return out
 
 
 def load_weights(c):
-    return {r["term"]: r["weight"] for r in c.execute("SELECT term, weight FROM terms")}
+    """Peso de cada tag ('p:...') e palavra ('w:...'), recalculado das suas curtidas, salvos e
+    rejeições (as recentes valem mais), sem as tags apagadas. Cache até algo mudar."""
+    key = _taste_key(c)
+    if key == _wcache["key"]:
+        return dict(_wcache["w"])
+    muted, w = muted_terms(c), {}
+    for r, pos, neg in taste_rows(c):
+        delta = pos + neg
+        if not delta:
+            continue
+        phrases, words = features(json.loads(r["data"]))
+        for p in phrases - muted:
+            w["p:" + p] = w.get("p:" + p, 0.0) + delta
+        for x in words - muted:
+            w["w:" + x] = w.get("w:" + x, 0.0) + delta * WORD_FACTOR
+    _wcache.update(key=key, t=time.time(), w=w)
+    return dict(w)
+
+
+def top_terms(weights, prefix="p:", positive=True, limit=80):
+    items = [(k[2:], v) for k, v in weights.items() if k.startswith(prefix) and (v > 0 if positive else v < 0)]
+    return sorted(items, key=lambda x: -x[1] if positive else x[1])[:limit]
 
 
 def score(pin, weights):
@@ -148,10 +216,9 @@ def taste_topics(c, weights=None):
         t = r["topic"]
         cands.append((t, 3.0 + max(weights.get("p:" + t, 0), 0)))
         seen.add(t)
-    for r in c.execute("SELECT term, weight FROM terms WHERE term LIKE 'p:%' AND weight > 0 "
-                       "ORDER BY weight DESC LIMIT 80"):
-        if r["term"][2:] not in seen and not label_avoided(r["term"][2:], avoids) and supported(c, r["term"]):
-            cands.append((r["term"][2:], r["weight"]))
+    for term, wt in top_terms(weights):
+        if term not in seen and not label_avoided(term, avoids) and supported(c, "p:" + term):
+            cands.append((term, wt))
     cands.sort(key=lambda x: -x[1])
     topics = []
     for label, w in cands:
@@ -175,13 +242,13 @@ def taste_topics(c, weights=None):
 # Uma tag só vira tema/busca automática se aparecer em MIN_SUPPORT pins diferentes que você curtiu
 # ou salvou; tag de uma foto só fica valendo apenas na nota (que é 80% visual mesmo).
 MIN_SUPPORT = 3
-_support = {"t": 0, "n": -1, "p": {}, "w": {}}
+_support = {"n": None, "p": {}, "w": {}}
 
 
 def support(c):
-    """{'p': {tag: nº de pins}, 'w': {palavra: nº de pins}} dos pins curtidos/salvos (cache de 60 s)."""
-    n = c.execute("SELECT (SELECT COUNT(*) FROM pins WHERE status='liked') + (SELECT COUNT(*) FROM saves)").fetchone()[0]
-    if n == _support["n"] and time.time() - _support["t"] < 60:
+    """{'p': {tag: nº de pins}, 'w': {palavra: nº de pins}} dos pins curtidos/salvos."""
+    n = _taste_key(c)
+    if n == _support["n"]:
         return _support
     ps, ws = {}, {}
     for r in c.execute("SELECT data FROM pins WHERE status='liked' "
@@ -191,7 +258,7 @@ def support(c):
             ps[p] = ps.get(p, 0) + 1
         for w in words:
             ws[w] = ws.get(w, 0) + 1
-    _support.update(t=time.time(), n=n, p=ps, w=ws)
+    _support.update(n=n, p=ps, w=ws)
     return _support
 
 
@@ -269,16 +336,69 @@ def related_queries(c, topics, exhausted):
     tw = set().union(*(t["words"] for t in topics)) if topics else set()
     avoids = avoid_list(c)
     aw = set().union(*(ws for _, ws in avoids)) if avoids else set()
-    out = [r["term"][2:] for r in c.execute(
-        "SELECT term FROM terms WHERE term LIKE 'p:%' AND weight > 0 ORDER BY weight DESC LIMIT 80")
-        if not (content_words(r["term"][2:]) & tw) and not label_avoided(r["term"][2:], avoids)
-        and supported(c, r["term"])]
-    top_words = [r["term"][2:] for r in c.execute(
-        "SELECT term FROM terms WHERE term LIKE 'w:%' AND weight > 0 ORDER BY weight DESC LIMIT 30")
-        if r["term"][2:] not in GENERIC and r["term"][2:] not in aw and supported(c, r["term"])][:12]
+    weights = load_weights(c)
+    out = [t for t, _ in top_terms(weights)
+           if not (content_words(t) & tw) and not label_avoided(t, avoids) and supported(c, "p:" + t)]
+    top_words = [t for t, _ in top_terms(weights, "w:", limit=30)
+                 if t not in GENERIC and t not in aw and supported(c, "w:" + t)][:12]
     if len(top_words) >= 2:
         out.append(" ".join(random.sample(top_words, 2)))
     return [q for q in out if q not in exhausted]
+
+
+# ---------------------------------------- buscas guiadas pela imagem
+# O Pinterest não deixa visitante anônimo pedir "pins parecidos com esta foto" (os ids vêm
+# criptografados e o endpoint dá 404). Então isso é feito aqui: as fotos que você curtiu/salvou são
+# agrupadas pelo vetor visual (k-means), e cada grupo de fotos parecidas vira buscas pelas tags que
+# as fotos DELE têm em comum. Tag errada de uma foto só não entra; quem decide o que buscar é a imagem.
+VIS_CLUSTERS = 8
+VIS_QUERY_SHARE = 0.7    # peso dos grupos visuais na escolha das buscas, relativo aos temas por tag
+_vcache = {"key": None, "t": 0.0, "v": []}
+
+
+def visual_topics(c):
+    """[{phrases, weight, size}] dos grupos visuais, do mais forte pro mais fraco."""
+    if not visual.ENABLED:
+        return []
+    key = _taste_key(c)
+    if key == _vcache["key"]:
+        return _vcache["v"]
+    np = visual.np
+    rows = [(r, pos) for r, pos, _ in taste_rows(c) if pos > 0 and r["emb"]]
+    out = []
+    if len(rows) >= 2 * MIN_SUPPORT:
+        X = np.stack([visual.from_blob(r["emb"]) for r, _ in rows])
+        wts = np.array([pos for _, pos in rows], np.float32)
+        k = max(1, min(VIS_CLUSTERS, len(rows) // 15))
+        C = X[np.random.default_rng(0).choice(len(X), k, replace=False)].copy()
+        for _ in range(15):                       # k-means esférico (similaridade de cosseno)
+            lab = (X @ C.T).argmax(1)
+            for j in range(k):
+                m = lab == j
+                if m.any():
+                    v = X[m].mean(0)
+                    C[j] = v / (np.linalg.norm(v) or 1)
+        lab = (X @ C.T).argmax(1)
+        sp, avoids, muted = support(c)["p"], avoid_list(c), muted_terms(c)
+        feats = [features(json.loads(r["data"]))[0] for r, _ in rows]
+        for j in range(k):
+            idx = np.where(lab == j)[0]
+            if len(idx) < MIN_SUPPORT:
+                continue
+            cnt = {}
+            for i in idx:
+                for p in feats[i]:
+                    cnt[p] = cnt.get(p, 0) + 1
+            # tags comuns no grupo e típicas DELE (não as que aparecem em tudo que você salva)
+            ranked = sorted(((n * n / sp.get(p, n), p) for p, n in cnt.items()
+                             if n >= MIN_SUPPORT and p not in muted and content_words(p)
+                             and not label_avoided(p, avoids)), reverse=True)
+            if ranked:
+                out.append({"phrases": [p for _, p in ranked[:4]], "weight": float(wts[idx].sum()),
+                            "size": int(len(idx))})
+    out.sort(key=lambda t: -t["weight"])
+    _vcache.update(key=key, t=time.time(), v=out)
+    return out
 
 
 def pick_queries(c, k=2):
@@ -296,6 +416,14 @@ def pick_queries(c, k=2):
         qs = [q for q in t["phrases"][:5] if q not in exhausted]
         if qs:
             cands[random.choice(qs)] = (t["weight"] ** SOFTEN) / (1 + pool[i] / 20)
+    vt = visual_topics(c)
+    if vt:
+        total = sum(cands.values()) or 1.0
+        vw = sum(t["weight"] for t in vt) or 1.0
+        for t in vt:
+            qs = [q for q in t["phrases"] if q not in exhausted and q not in cands]
+            if qs:
+                cands[random.choice(qs)] = total * VIS_QUERY_SHARE * t["weight"] / vw
     explore = related_queries(c, topics, exhausted)
     if explore:
         total = sum(cands.values()) or 1.0
@@ -522,15 +650,15 @@ def background_worker():
 
 def taste_vectors(c):
     pos, pos_w, neg = [], [], []
-    for r in c.execute("SELECT emb, status, EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig) AS saved "
-                       "FROM pins WHERE (status!='' OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)) "
-                       "AND emb IS NOT NULL AND length(emb)>0"):
+    for r, pw, nw in taste_rows(c):
+        if not r["emb"]:
+            continue
         v = visual.from_blob(r["emb"])
-        if r["status"] == "disliked":
+        if nw and not pw:
             neg.append(v)
-        elif r["saved"] or r["status"] == "liked":
+        elif pw:
             pos.append(v)
-            pos_w.append(W_SAVE if r["saved"] else W_LIKE)
+            pos_w.append(pw)
     np = visual.np
     return (np.array(pos, np.float32).reshape(-1, visual.DIM), np.array(pos_w, np.float32),
             np.array(neg, np.float32).reshape(-1, visual.DIM))
@@ -685,6 +813,120 @@ def build_feed(n):
     return res
 
 
+def sim_label(s):
+    return "muito parecida" if s >= 0.85 else "parecida" if s >= 0.7 else "um pouco parecida"
+
+
+def explain(sig):
+    """Por que esse pin apareceu: foto sua mais parecida, tema, busca de origem e as tags que pesaram."""
+    with db_lock, db() as c:
+        pin = get_pin(c, sig)
+        if not pin:
+            raise KeyError("pin desconhecido")
+        row = c.execute("SELECT query, emb FROM pins WHERE sig=?", (sig,)).fetchone()
+        weights = load_weights(c)
+        topics = taste_topics(c, weights)
+        phrases, words = features(pin)
+        tags = {}
+        for t, w in [(p, weights.get("p:" + p, 0.0)) for p in phrases] + \
+                    [(x, weights.get("w:" + x, 0.0)) for x in words]:
+            if abs(w) > abs(tags.get(t, 0.0)):
+                tags[t] = w
+        up = sorted(((t, w) for t, w in tags.items() if w > 0.05), key=lambda x: -x[1])[:6]
+        down = sorted(((t, w) for t, w in tags.items() if w < -0.05), key=lambda x: x[1])[:6]
+        ti = pin_topic(pin, topics, row["query"])
+        avoided = [t for t, ws in avoid_list(c) if t in phrases or ws <= words]
+        similar = None
+        if visual.ENABLED and row["emb"]:
+            cand = [(r, pw) for r, pw, _ in taste_rows(c) if pw > 0 and r["emb"] and r["sig"] != sig]
+            if cand:
+                sims = visual.np.stack([visual.from_blob(r["emb"]) for r, _ in cand]) @ visual.from_blob(row["emb"])
+                i = int(sims.argmax())
+                r = cand[i][0]
+                saved = c.execute("SELECT 1 FROM saves WHERE sig=?", (r["sig"],)).fetchone()
+                d = json.loads(r["data"])
+                s = float(sims[i])
+                similar = {"sig": r["sig"], "sim": round(s, 2), "label": sim_label(s),
+                           "src": f"/img/{r['sig']}" if saved else d.get("thumb"),
+                           "title": d.get("title", ""), "saved": bool(saved)}
+        return {"query": row["query"], "topic": topics[ti]["label"] if ti is not None else None,
+                "similar": similar, "avoided": avoided,
+                "up": [{"term": t, "w": round(w, 2)} for t, w in up],
+                "down": [{"term": t, "w": round(w, 2)} for t, w in down]}
+
+
+COL_QUERIES = 2   # buscas por página no feed "mais disso" de uma coleção
+
+
+def collection_feed(cid, page=0):
+    """Feed 'mais disso': busca pelas tags que as fotos da coleção têm em comum e ordena pela
+    semelhança visual com elas (80%) e pelas tags (20%)."""
+    with db_lock, db() as c:
+        name = coll_name(c, cid)
+        rows = c.execute("SELECT p.data, p.emb FROM saves s JOIN pins p ON p.sig=s.sig "
+                         "WHERE s.collection_id=?", (cid,)).fetchall()
+        muted, avoids = muted_terms(c), avoid_list(c)
+    if not rows:
+        return []
+    cnt = {}
+    for r in rows:
+        for p in features(json.loads(r["data"]))[0]:
+            cnt[p] = cnt.get(p, 0) + 1
+    need = 2 if len(rows) >= 4 else 1
+    qs = [p for p, n in sorted(cnt.items(), key=lambda x: -x[1])
+          if n >= need and p not in muted and content_words(p) and not label_avoided(p, avoids)][:12] or [name]
+    if page == 0:
+        with db_lock, db() as c:
+            c.executemany("DELETE FROM queries WHERE query=? AND exhausted=1", [(q,) for q in qs])
+    got, tried = [], 0
+    with fetch_lock:
+        for k in range(len(qs)):
+            if tried >= COL_QUERIES:
+                break
+            q = qs[(page * COL_QUERIES + k) % len(qs)]
+            try:
+                res = fetch_query(q)
+            except net.Blocked:
+                break
+            except Exception as e:
+                print(f"[aviso] busca '{q}' falhou: {e}", file=sys.stderr)
+                continue
+            if res:
+                tried += 1
+                got += res
+    embed_sigs([p["sig"] for p in got])
+    qset = set(qs)
+    with db_lock, db() as c:
+        dedup, info = Dedup(c), _rows_for(c, got)
+        out = []
+        for p in got:
+            r = info.get(p["sig"])
+            if (r and r["status"] == "disliked") or dedup.is_dup(p["sig"], p, r and r["phash"], r and r["emb"]):
+                continue
+            dedup.add(p["sig"], p, r and r["phash"], r and r["emb"])
+            out.append(p)
+        if not out:
+            return []
+        tag_s = [len(features(p)[0] & qset) for p in out]
+        vis = [0.0] * len(out)
+        cvecs = [visual.from_blob(r["emb"]) for r in rows if r["emb"]]
+        if visual.ENABLED and cvecs:
+            M = visual.np.stack(cvecs)
+            for i, p in enumerate(out):
+                e = info[p["sig"]]["emb"]
+                if e:
+                    s = M @ visual.from_blob(e)
+                    vis[i] = float(visual.np.sort(s)[-min(3, len(s)):].mean())
+                else:
+                    vis[i] = None
+        known = [v for v in vis if v is not None]
+        mid = sorted(known)[len(known) // 2] if known else 0.0
+        vr, tr = rank01([mid if v is None else v for v in vis]), rank01(tag_s)
+        key = [W_VISUAL * vr[i] + (1 - W_VISUAL) * tr[i] + random.uniform(0, 0.05) for i in range(len(out))]
+        out = [out[i] for i in sorted(range(len(out)), key=lambda i: -key[i])]
+        return decorate(c, out)
+
+
 def _rows_for(c, pins):
     out = {}
     for p in pins:
@@ -812,15 +1054,8 @@ def set_status(sig, action):
         new = {"like": "liked", "dislike": "disliked", "clear": ""}[action]
         if old == new:
             new = ""  # clicar de novo desfaz
-        if old == "liked":
-            bump(c, pin, -W_LIKE)
-        if old == "disliked":
-            bump(c, pin, -W_DISLIKE)
-        if new == "liked":
-            bump(c, pin, W_LIKE)
-        if new == "disliked":
-            bump(c, pin, W_DISLIKE)
-        c.execute("UPDATE pins SET status=? WHERE sig=?", (new, sig))
+        c.execute("UPDATE pins SET status=?, status_at=? WHERE sig=?", (new, time.time(), sig))
+    taste_changed()
     wake.set()
     return new
 
@@ -902,14 +1137,12 @@ def save_pin(sig, cid):
             except Exception:
                 pinterest.download(pin["thumb"], dest)
     with db_lock, db() as c:
-        first_save = not c.execute("SELECT 1 FROM saves WHERE sig=?", (sig,)).fetchone()
         c.execute("INSERT INTO saves(sig,collection_id,file,saved_at) VALUES(?,?,?,?)",
                   (sig, cid, dest, time.time()))
-        if first_save:
-            bump(c, pin, W_SAVE)
         if c.execute("SELECT length(emb) FROM pins WHERE sig=?", (sig,)).fetchone()[0] == 0:
             c.execute("UPDATE pins SET emb=NULL WHERE sig=?", (sig,))  # tenta de novo com o arquivo local
         c.execute("UPDATE pins SET phash=NULL WHERE sig=? AND phash=''", (sig,))
+    taste_changed()
     wake.set()
 
 
@@ -919,10 +1152,7 @@ def unsave_pin(sig, cid):
         if not r:
             return
         c.execute("DELETE FROM saves WHERE sig=? AND collection_id=?", (sig, cid))
-        if not c.execute("SELECT 1 FROM saves WHERE sig=?", (sig,)).fetchone():
-            pin = get_pin(c, sig)
-            if pin:
-                bump(c, pin, -W_SAVE)
+    taste_changed()
     if os.path.exists(r["file"]):
         os.remove(r["file"])
     with db_lock, db() as c:
@@ -1089,6 +1319,8 @@ class Handler(BaseHTTPRequestHandler):
                     q = qs.get("q", "").strip()
                     if q:
                         return self.send(200, search_feed(q, int(qs.get("page", 0))))
+                    if qs.get("col"):
+                        return self.send(200, collection_feed(int(qs["col"]), int(qs.get("page", 0))))
                     return self.send(200, build_feed(int(qs.get("n", 30))))
                 if path == "/api/collections":
                     return self.send(200, list_collections())
@@ -1098,6 +1330,8 @@ class Handler(BaseHTTPRequestHandler):
                     with db_lock, db() as c:
                         return self.send(200, [r["topic"] for r in c.execute(
                             "SELECT topic FROM interests ORDER BY added")])
+                if path == "/api/why":
+                    return self.send(200, explain(qs["sig"]))
                 if path == "/api/avoid":
                     with db_lock, db() as c:
                         return self.send(200, [r["topic"] for r in c.execute(
@@ -1107,15 +1341,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, {"url": u, "qr": qr_svg(u) if u else None})
                 if path == "/api/profile":
                     with db_lock, db() as c:
-                        top = [{"term": r["term"][2:], "w": round(r["weight"], 2)} for r in c.execute(
-                            "SELECT term, weight FROM terms WHERE weight>0 ORDER BY weight DESC LIMIT 20")]
-                        low = [{"term": r["term"][2:], "w": round(r["weight"], 2)} for r in c.execute(
-                            "SELECT term, weight FROM terms WHERE weight<0 ORDER BY weight LIMIT 12")]
+                        merged = {}
+                        for k, v in load_weights(c).items():   # tag e palavra iguais: fica a de maior peso
+                            if abs(v) > abs(merged.get(k[2:], 0.0)):
+                                merged[k[2:]] = v
+                        top = [{"term": t, "w": round(v, 2)} for t, v in
+                               sorted(((t, v) for t, v in merged.items() if v > 0), key=lambda x: -x[1])[:20]]
+                        low = [{"term": t, "w": round(v, 2)} for t, v in
+                               sorted(((t, v) for t, v in merged.items() if v < 0), key=lambda x: x[1])[:12]]
+                        muted = sorted(muted_terms(c))
+                        groups = [{"phrases": t["phrases"], "size": t["size"]} for t in visual_topics(c)]
                         emb = c.execute("SELECT COUNT(*) FROM pins WHERE length(emb)>0").fetchone()[0]
                         pos, _, neg = taste_vectors(c) if visual.ENABLED else ([], [], [])
                         vis = {"enabled": visual.ENABLED, "error": visual.ERROR, "embedded": emb,
                                "pos": len(pos), "neg": len(neg)}
-                        return self.send(200, {"top": top, "low": low, "visual": vis, "rede": net.status()})
+                        return self.send(200, {"top": top, "low": low, "muted": muted, "groups": groups,
+                                               "half_life": HALF_LIFE_DAYS, "visual": vis, "rede": net.status()})
             else:
                 b = self.body()
                 if path == "/api/action":
@@ -1152,6 +1393,18 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/interests/remove":
                     with db_lock, db() as c:
                         c.execute("DELETE FROM interests WHERE topic=?", (b["topic"],))
+                    return self.send(200, {"ok": True})
+                if path == "/api/terms/mute":
+                    t = b["term"].strip().lower()[:120]
+                    if t:
+                        with db_lock, db() as c:
+                            c.execute("INSERT OR IGNORE INTO muted VALUES(?)", (t,))
+                        taste_changed()
+                    return self.send(200, {"ok": True})
+                if path == "/api/terms/unmute":
+                    with db_lock, db() as c:
+                        c.execute("DELETE FROM muted WHERE term=?", (b["term"],))
+                    taste_changed()
                     return self.send(200, {"ok": True})
                 if path == "/api/avoid/add":
                     t = b["topic"].strip().lower()[:80]
