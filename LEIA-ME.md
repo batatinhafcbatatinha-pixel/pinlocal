@@ -1,0 +1,44 @@
+# PinLocal
+
+Feed do Pinterest com curtir, "mostrar menos" e coleções, tudo salvo no seu computador.
+Não usa login: **nada passa pela sua conta do Pinterest**, então não tem como ela ser banida por salvar demais.
+
+## Como usar
+Dê dois cliques em `iniciar.bat` (ou rode `python server.py`). O navegador abre em http://127.0.0.1:8765.
+Na primeira vez, ele instala o aprendizado visual (onnxruntime + modelo CLIP de ~85 MB) dentro da própria
+pasta, em `.venv` e `models`, sem mexer no resto do seu Python. Pra parar, feche a janela preta.
+
+- **Feed**: escolha alguns temas. Passe o mouse num pin pra ver **Salvar**, **👍 Mais** e **👎 Menos**. Clicar na imagem abre os detalhes, as tags e o botão "Buscar parecidos".
+- **Busca**: a barra do topo busca direto no Pinterest. O botão "+ Usar como tema" coloca a busca no feed.
+- **Coleções**: cada coleção é uma pasta de verdade em `data/colecoes/<nome>/`, com as imagens em tamanho original. O botão **Abrir pasta** abre ela no Explorer, de onde dá pra arrastar direto pro Figma ou Photoshop.
+- **Meu gosto**: mostra o que o algoritmo aprendeu.
+
+## No celular
+O `iniciar.bat` libera o acesso pela rede e mostra na janela preta o link e um QR code
+(ex.: `http://192.168.15.3:8765`). O botão 📱 no topo do site também mostra os dois.
+O celular precisa estar no mesmo Wi-Fi e o PC ligado com a janela aberta.
+Dica: "Adicionar à tela inicial" no navegador do celular transforma o site num ícone de app.
+O IP pode mudar se o roteador reiniciar; o link certo sempre aparece ao abrir o .bat.
+Qualquer aparelho no seu Wi-Fi consegue abrir o site, o que é ok numa rede de casa.
+
+## Como o algoritmo funciona
+**Pela imagem (o principal):** um modelo de visão (CLIP) roda no seu PC e transforma cada imagem num
+"vetor de estilo" (cor, composição, assunto, técnica). O feed prioriza imagens que se parecem com
+*algumas* das suas favoritas. Ele não compara com a média delas, então você pode gostar de estilos bem diferentes
+ao mesmo tempo. Imagens quase iguais a algo que você rejeitou somem. Começa a valer depois de 2 curtidas ou salvamentos.
+
+**Pelas tags (apoio):** o Pinterest marca cada imagem com tags (ex.: "minimal editorial typography").
+Curtir soma +1, salvar +2 e "mostrar menos" −1,5 às tags e palavras do pin. As tags com mais peso
+viram as próximas buscas, e é assim que pins novos chegam até o filtro visual.
+
+Ordem final: 65% visual + 35% tags + uma pitada de aleatoriedade pra não ficar repetitivo.
+Um trabalhador em segundo plano deixa o próximo lote buscado e analisado enquanto você rola a página.
+
+## Bom saber
+- Usa endpoints internos (não oficiais) do site do Pinterest. Se a busca parar de funcionar um dia, o ajuste é em `pinterest.py`.
+- Tem um intervalo de 2s entre requisições ao Pinterest pra não ter seu IP limitado.
+- Backup: copie a pasta `data/` (o banco `pinlocal.db` + as imagens).
+- Se o aprendizado visual não instalar, o app funciona do mesmo jeito, só com as tags ("Meu gosto" mostra o status).
+  Neste PC, `msvcp140.dll` em System32 é de 2015 e quebra o onnxruntime. O `setup.py` contorna isso copiando uma
+  versão nova só pra dentro da pasta do projeto. Reinstalar o Visual C++ Redistributable resolveria de vez:
+  https://aka.ms/vs/17/release/vc_redist.x64.exe

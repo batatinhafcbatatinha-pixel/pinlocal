@@ -1,0 +1,7 @@
+# ambiente e modelo (o setup.py recria/baixa)
+.venv/
+models/
+# seus dados: banco, coleções e imagens salvas
+data/
+__pycache__/
+*.pyc

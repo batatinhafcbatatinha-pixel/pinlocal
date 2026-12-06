@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>PinLocal</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="logo" href="/" data-nav>PinLocal</a>
+  <nav>
+    <a href="/" data-nav data-tab="feed">Feed</a>
+    <a href="/colecoes" data-nav data-tab="colecoes">Coleções</a>
+  </nav>
+  <form id="searchForm" class="search">
+    <input id="searchInput" type="search" placeholder="Buscar no Pinterest…" autocomplete="off">
+  </form>
+  <button id="phoneBtn" class="ghost" title="Abrir no celular">📱</button>
+  <button id="profileBtn" class="ghost" title="O que o algoritmo aprendeu">Meu gosto</button>
+</header>
+
+<main id="app"></main>
+
+<nav class="tabbar">
+  <a href="/" data-nav data-tab="feed"><span class="ic">⌂</span>Feed</a>
+  <a href="/colecoes" data-nav data-tab="colecoes"><span class="ic">▦</span>Coleções</a>
+  <button id="profileTab"><span class="ic">♡</span>Meu gosto</button>
+</nav>
+
+<div id="modal" class="modal hidden"></div>
+<div id="backdrop" class="backdrop hidden"></div>
+<div id="popover" class="popover hidden"></div>
+<div id="toast" class="toast hidden"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
