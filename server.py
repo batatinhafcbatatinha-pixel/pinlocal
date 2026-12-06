@@ -3,6 +3,7 @@
 Rodar:  python server.py   (abre http://127.0.0.1:8765)
 Só usa a biblioteca padrão do Python, então não precisa instalar nada.
 """
+import contextlib
 import json
 import math
 import os
@@ -19,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, unquote
 
+import net
 import pinterest
 import visual
 
@@ -33,6 +35,7 @@ PORT = int(os.environ.get("PINLOCAL_PORT") or 8765)
 os.makedirs(COLL_DIR, exist_ok=True)
 os.makedirs(POSTER_DIR, exist_ok=True)
 VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v")
+net.configure(os.path.join(DATA, "rede.json"))   # pausas pedidas pelo Pinterest valem mesmo após reiniciar
 db_lock = threading.RLock()
 fetch_lock = threading.Lock()
 
@@ -317,8 +320,13 @@ def fill_pool(target, max_queries=None):
                 return
             queries = pick_queries(c, k=max_queries or (3 if have < target / 3 else 1))
         for q in queries:
+            if net.paused():
+                break
             try:
                 fetch_query(q)
+            except net.Blocked as e:
+                print(f"[aviso] Pinterest pediu pausa ({e.retry_in:.0f} s); sem buscas até lá", file=sys.stderr)
+                break
             except Exception as e:
                 print(f"[aviso] busca '{q}' falhou: {e}", file=sys.stderr)
 
@@ -329,20 +337,28 @@ wake = threading.Event()
 _pool = ThreadPoolExecutor(4)
 
 
-def _load_image(r):
+RETRY = object()   # falha passageira (pausa/timeout): tenta de novo depois, não marca como quebrada
+
+
+def _load_image(r, bg=False):
     try:
         f = local_image(r["sig"])
         if f:
             return visual.Image.open(f)
-        return visual.fetch_image(visual.small_url(json.loads(r["data"])["thumb"]))
+        with net.background() if bg else contextlib.nullcontext():
+            return visual.fetch_image(visual.small_url(json.loads(r["data"])["thumb"]))
+    except (net.Blocked, TimeoutError):
+        return RETRY
     except Exception:
         return None
 
 
 def _process(rows):
     """Calcula hash perceptual (+ vetor visual, se o modelo estiver instalado) das linhas dadas."""
-    imgs = list(_pool.map(_load_image, rows))
-    ok = [(r, im) for r, im in zip(rows, imgs) if im is not None]
+    bg = net.is_bg()      # as threads do pool não herdam a prioridade; passa adiante
+    imgs = list(_pool.map(lambda r: _load_image(r, bg), rows))
+    later = {r["sig"] for r, im in zip(rows, imgs) if im is RETRY}
+    ok = [(r, im) for r, im in zip(rows, imgs) if im is not None and im is not RETRY]
     hashes = {}
     for r, im in ok:
         try:
@@ -359,11 +375,14 @@ def _process(rows):
             print(f"[aviso] falha no modelo visual: {e}", file=sys.stderr)
     with db_lock, db() as c:
         for r in rows:
+            if r["sig"] in later:
+                continue
             if r["phash"] is None:
                 c.execute("UPDATE pins SET phash=? WHERE sig=?", (hashes.get(r["sig"], ""), r["sig"]))
             if visual.ENABLED and r["emb"] is None:
                 v = vecs.get(r["sig"])
                 c.execute("UPDATE pins SET emb=? WHERE sig=?", (visual.to_blob(v) if v is not None else b"", r["sig"]))
+    return len(rows) - len(later)
 
 
 def _missing():
@@ -385,7 +404,8 @@ def embed_pending(limit=32, budget=None):
                     "ORDER BY (status!='' OR saved) DESC, added DESC LIMIT 8").fetchall()
             if not rows:
                 break
-            _process(rows)
+            if not _process(rows):
+                break            # tudo ficou pra depois (Pinterest em pausa/lento): não fica em loop
             done += len(rows)
     return done
 
@@ -413,17 +433,20 @@ def background_worker():
     while True:
         wake.wait(timeout=60)
         wake.clear()
+        if net.paused():
+            continue      # Pinterest pediu pausa: o fundo não insiste
         try:
             with db_lock, db() as c:
                 has_taste = c.execute("SELECT 1 FROM pins WHERE status!='' LIMIT 1").fetchone() or \
                     c.execute("SELECT 1 FROM interests LIMIT 1").fetchone()
             if has_taste:
-                for _ in range(3):              # deixa ~90 candidatos prontos (com vetor) pro próximo scroll
+                with net.background():          # cede a vez pro que você está pedindo agora
+                    for _ in range(3):          # deixa ~90 candidatos prontos (com vetor) pro próximo scroll
+                        while embed_pending(limit=16):
+                            pass
+                        fill_pool(90, max_queries=1)
                     while embed_pending(limit=16):
                         pass
-                    fill_pool(90, max_queries=1)
-                while embed_pending(limit=16):
-                    pass
         except Exception:
             traceback.print_exc()
 
@@ -588,6 +611,8 @@ def search_feed(query, page=0):
         for cq, w in combos:
             try:
                 got = fetch_query(cq)
+            except net.Blocked:
+                break                       # sem insistir: vai direto pra busca normal
             except Exception as e:
                 print(f"[aviso] busca '{cq}' falhou: {e}", file=sys.stderr)
                 continue
@@ -970,7 +995,7 @@ class Handler(BaseHTTPRequestHandler):
                         pos, _, neg = taste_vectors(c) if visual.ENABLED else ([], [], [])
                         vis = {"enabled": visual.ENABLED, "error": visual.ERROR, "embedded": emb,
                                "pos": len(pos), "neg": len(neg)}
-                        return self.send(200, {"top": top, "low": low, "visual": vis})
+                        return self.send(200, {"top": top, "low": low, "visual": vis, "rede": net.status()})
             else:
                 b = self.body()
                 if path == "/api/action":
@@ -1009,6 +1034,12 @@ class Handler(BaseHTTPRequestHandler):
                         c.execute("DELETE FROM interests WHERE topic=?", (b["topic"],))
                     return self.send(200, {"ok": True})
             self.send(404, {"error": "rota desconhecida"})
+        except net.Blocked as e:
+            mins = max(1, round(e.retry_in / 60))
+            self.send(503, {"error": f"{e} (cerca de {mins} min)" if e.retry_in > 20 else str(e),
+                            "retry_in": round(e.retry_in)})
+        except TimeoutError as e:
+            self.send(504, {"error": f"O Pinterest demorou pra responder; tente de novo. ({e})"})
         except (KeyError, ValueError) as e:
             self.send(400, {"error": str(e).strip("'")})
         except Exception as e:

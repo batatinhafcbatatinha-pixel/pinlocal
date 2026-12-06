@@ -7,11 +7,11 @@ Se as dependências ou o modelo não estiverem instalados, o app funciona só co
 import io
 import os
 import threading
-import urllib.request
+
+import net
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.join(ROOT, "models", "clip-vision-q.onnx")
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 try:
     import numpy as np
@@ -62,9 +62,7 @@ def small_url(url):
 
 
 def fetch_image(url):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://www.pinterest.com/"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return Image.open(io.BytesIO(r.read()))
+    return Image.open(io.BytesIO(net.get_bytes(url)))
 
 
 def embed(images):

@@ -1,51 +1,27 @@
 """Cliente deslogado do Pinterest (endpoints internos do site).
 
-Nunca usa cookies nem conta: sua conta do Pinterest fica fora disso.
+Nunca usa sua conta: só cookies anônimos de visitante, guardados na memória (ver net.py).
+Toda a parte de ritmo, retentativas, pausas e timeouts fica em net.py.
 Endpoints não oficiais podem mudar; se a busca parar de funcionar, é aqui que se ajusta.
 """
 import json
-import os
 import re
-import shutil
-import threading
-import time
 import urllib.parse
-import urllib.request
 
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-MIN_INTERVAL = 2.0  # segundos entre requisições ao Pinterest (pra não ser bloqueado por IP)
+import net
 
-_lock = threading.Lock()
-_last = 0.0
-
-
-def _throttle():
-    global _last
-    with _lock:
-        wait = _last + MIN_INTERVAL - time.time()
-        if wait > 0:
-            time.sleep(wait)
-        _last = time.time()
-
-
-def _get(resource, options, source_url):
-    _throttle()
+def _get(resource, options, source_url, handler="www/search/[scope].js", cache=True):
     q = urllib.parse.urlencode({
         "source_url": source_url,
-        "data": json.dumps({"options": options, "context": {}}),
+        "data": json.dumps({"options": options, "context": {}}, separators=(",", ":")),
     })
-    req = urllib.request.Request(
+    return net.get_json(
         f"https://www.pinterest.com/resource/{resource}/get/?{q}",
-        headers={
-            "User-Agent": UA,
-            "Accept": "application/json",
-            "X-Requested-With": "XMLHttpRequest",
-            "X-Pinterest-PWS-Handler": "www/search/[scope].js",
-        },
+        referer="https://www.pinterest.com" + source_url,
+        extra_headers={"X-Pinterest-PWS-Handler": handler, "X-Pinterest-Source-Url": source_url,
+                       "X-Pinterest-AppState": "active"},
+        cache=cache,
     )
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return json.load(r)
 
 
 def _video_lists(p):
@@ -153,19 +129,12 @@ def pin_video(pin_id):
     """A busca às vezes não traz a URL do vídeo; aqui pega o pin completo e extrai o MP4."""
     if not pin_id:
         return None
-    rr = _get("PinResource", {"id": pin_id, "field_set_key": "detailed"}, f"/pin/{pin_id}/")["resource_response"]
+    rr = _get("PinResource", {"id": pin_id, "field_set_key": "detailed"}, f"/pin/{pin_id}/",
+              handler="www/pin/[id].js")["resource_response"]
     data = rr.get("data") or {}
     return video_url(data) if isinstance(data, dict) else None
 
 
 def download(url, dest_path):
-    _throttle()
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://www.pinterest.com/"})
-    tmp = dest_path + ".part"
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-            shutil.copyfileobj(r, f, 1 << 16)   # em pedaços: vídeos podem ser grandes
-        os.replace(tmp, dest_path)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+    """Baixa imagem/vídeo do CDN com retomada se a conexão cair (ver net.request)."""
+    net.download(url, dest_path)

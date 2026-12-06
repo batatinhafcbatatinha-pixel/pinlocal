@@ -48,7 +48,15 @@ também aparecem, e ~20% são recomendações fora dos seus temas que combinam c
 
 ## Bom saber
 - Usa endpoints internos (não oficiais) do site do Pinterest. Se a busca parar de funcionar um dia, o ajuste é em `pinterest.py`.
-- Tem um intervalo de 2s entre requisições ao Pinterest pra não ter seu IP limitado.
+- Toda a rede passa por `net.py`, feito pra não ter seu IP limitado nem travar:
+  - **Ritmo:** 1 pedido por vez à API, a cada ~2–3 s com variação aleatória. Se o Pinterest reclamar (429 ou
+    captcha), o intervalo dobra e depois volta devagar. Há cota por hora e por dia.
+  - **Pausa automática:** 3 bloqueios seguidos fazem o app pausar sozinho (1 min, 2, 4… até 30 min). A pausa
+    vale mesmo se você reiniciar o app (`data/rede.json`), e o app avisa em vez de insistir.
+  - **Falhas passageiras:** tenta de novo com espera crescente, respeitando o `Retry-After`. Downloads que caem no
+    meio continuam de onde pararam. Cada pedido tem prazo, então nada fica travado.
+  - **Prioridade:** o que você pede passa na frente do trabalho em segundo plano.
+  - **Sua conta fica de fora:** só usa cookies anônimos de visitante, guardados na memória.
 - Backup: copie a pasta `data/` (o banco `pinlocal.db` + as imagens).
 - Se o aprendizado visual não instalar, o app funciona do mesmo jeito, só com as tags ("Meu gosto" mostra o status).
   Neste PC, `msvcp140.dll` em System32 é de 2015 e quebra o onnxruntime. O `setup.py` contorna isso copiando uma
