@@ -72,7 +72,7 @@ function card(p, opts) {
       <div class="badges"></div>
       <div class="overlay">
         <div class="row">${opts.local
-          ? `<button data-act="remove">Remover</button>`
+          ? `<button class="primary" data-act="save" title="Salvar em outra coleção">Salvar em…</button><button data-act="remove">Remover</button>`
           : `<button class="primary" data-act="save">Salvar</button>`}</div>
         <div class="row bottom">
           <button data-act="like" title="Mostrar mais disso">👍<span class="lbl"> Mais</span></button>
@@ -131,7 +131,7 @@ async function onCardClick(e, el, p, opts) {
   if (!btn) return openPin(p, opts);
   e.stopPropagation();
   const act = btn.dataset.act;
-  if (act === "save") return savePopover(btn, p);
+  if (act === "save") return savePopover(btn, p, opts.collectionId);
   if (act === "like") return setStatus(p, "like");
   if (act === "dislike") {
     await setStatus(p, "dislike");
@@ -166,16 +166,16 @@ function dismiss(el, p) {
 function closePopover() { $("#popover").classList.add("hidden"); $("#backdrop").classList.add("hidden"); }
 document.addEventListener("click", e => { if (!e.target.closest("#popover") && !e.target.closest('[data-act="save"]')) closePopover(); });
 
-async function savePopover(anchor, p) {
+async function savePopover(anchor, p, excludeId) {
   const pop = $("#popover");
   await loadCollections();
   const last = Number(localStorage.lastCollection || 0);
-  const ordered = [...collections].sort((a, b) => (b.id === last) - (a.id === last));
+  const ordered = collections.filter(c => c.id !== excludeId).sort((a, b) => (b.id === last) - (a.id === last));
   pop.innerHTML = `<h4>Salvar em</h4>
     <div class="list">${ordered.map(c => `
       <div class="item" data-id="${c.id}"><span>${esc(c.name)}</span>
         <span class="tag">${(p.saved_in || []).includes(c.id) ? "Salvo ✓" : ""}</span></div>`).join("")
-      || `<div class="status" style="padding:10px">Nenhuma coleção ainda</div>`}</div>
+      || `<div class="status" style="padding:10px">${excludeId ? "Nenhuma outra coleção" : "Nenhuma coleção ainda"}</div>`}</div>
     <form><input type="text" placeholder="Nova coleção" required><button class="primary">Criar</button></form>`;
   const r = anchor.getBoundingClientRect();
   pop.style.top = (r.bottom + window.scrollY + 6) + "px";
@@ -221,7 +221,7 @@ function openPin(p, opts = {}) {
     <div class="info">
       <button class="ghost close" data-x>✕</button>
       <div class="acts">
-        ${opts.local ? "" : `<button class="primary" data-act="save">Salvar</button>`}
+        <button class="primary" data-act="save">${opts.local ? "Salvar em…" : "Salvar"}</button>
         <button data-a="like">👍 Mais</button><button data-a="dislike">👎 Menos</button>
         <button data-a="similar">Buscar parecidos</button>
       </div>
@@ -255,7 +255,7 @@ function openPin(p, opts = {}) {
     const tag = e.target.closest("[data-tag]");
     if (tag) { closeModal(); return go("/?q=" + encodeURIComponent(tag.dataset.tag)); }
     const b = e.target.closest("button"); if (!b) return;
-    if (b.dataset.act === "save") return savePopover(b, p);
+    if (b.dataset.act === "save") return savePopover(b, p, opts.collectionId);
     if (b.dataset.a === "similar") { closeModal(); return go("/?q=" + encodeURIComponent(similar)); }
     if (b.dataset.a) { await setStatus(p, b.dataset.a); sync(); }
   };
@@ -297,18 +297,26 @@ async function interestsBar() {
   const list = await api("/api/interests");
   const bar = document.createElement("div");
   bar.className = "bar";
+  const chip = t => `<span class="chip"><a href="/?q=${encodeURIComponent(t)}" data-nav>${esc(t)}</a>
+      <button data-rm="${esc(t)}" title="Remover tema">×</button></span>`;
   bar.innerHTML = `<span class="label">Seus temas:</span>
-    ${list.map(t => `<span class="chip"><a href="/?q=${encodeURIComponent(t)}" data-nav>${esc(t)}</a>
-      <button data-rm="${esc(t)}" title="Remover tema">×</button></span>`).join("")}
-    <form class="chip add"><input type="text" placeholder="+ adicionar tema"></form>`;
+    <form class="chip add"><input type="text" placeholder="+ adicionar tema" enterkeyhint="done"></form>
+    ${list.map(chip).join("")}`;
   bar.onclick = async e => {
     const rm = e.target.closest("[data-rm]");
     if (rm) { await api("/api/interests/remove", { topic: rm.dataset.rm }); rm.parentElement.remove(); }
   };
   $("form", bar).onsubmit = async e => {
     e.preventDefault();
-    const v = $("input", bar).value.trim(); if (!v) return;
-    await api("/api/interests/add", { topic: v }); route();
+    const input = $("input", bar);
+    const v = input.value.trim().toLowerCase().slice(0, 80); if (!v) return;
+    try { await api("/api/interests/add", { topic: v }); } catch (err) { return toast(err.message); }
+    input.value = "";
+    if (![...bar.querySelectorAll("[data-rm]")].some(b => b.dataset.rm === v)) {
+      list.push(v);
+      $("form", bar).insertAdjacentHTML("afterend", chip(v));
+    }
+    toast(`Tema “${v}” adicionado`);
   };
   return { bar, list };
 }
