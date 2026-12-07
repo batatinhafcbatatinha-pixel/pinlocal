@@ -48,8 +48,17 @@ também aparecem, e ~20% são recomendações fora dos seus temas que combinam c
 
 ## Reddit
 
-Busque ou adicione como tema `r/nome` (ex.: `r/beach`) para pins de um subreddit: primeiro os
-posts em alta, depois os mais votados de sempre. Fotos, galerias (até 5 fotos por post, uma por pin)
+Com a sessão conectada, o feed busca no Reddit sozinho, guiado pelo seu gosto: as suas tags e temas,
+o nome das suas coleções e os subreddits dos posts do Reddit que você curtiu ou salvou viram
+buscas. Cada tag/nome vira os subreddits mais relevantes (ex.: "kylie jenner" → r/KylieJenner), e
+os posts entram no mesmo ranking (80% visual) dos pins do Pinterest. Mais ou menos 1/3 das buscas
+vai pro Reddit. O "mais disso" de uma coleção também traz posts dos subreddits com o nome dela.
+
+Só leitura: o PinLocal só lê listas de posts e busca subreddits. Nunca posta, vota, se inscreve ou
+cria nada na sua conta (o `reddit.py` recusa qualquer outro endereço).
+
+Também dá pra buscar direto `r/nome` (ex.: `r/beach`): primeiro os posts em alta, depois os mais
+votados de sempre. Fotos, galerias (até 5 fotos por post, uma por pin)
 e vídeos entram no mesmo feed, com o mesmo gosto e as mesmas coleções. Vídeo do Reddit toca sem som
 (o som vem num arquivo à parte). Buscar texto dentro do subreddit não dá: a API recusa.
 

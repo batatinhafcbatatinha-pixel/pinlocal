@@ -407,6 +407,13 @@ def visual_topics(c):
     return out
 
 
+REDDIT_SHARE = 0.2       # fração das buscas automáticas (pelas suas tags) que vão pro Reddit, se conectado
+REDDIT_COL_SHARE = 0.15  # peso extra, no sorteio das buscas, do nome das coleções no Reddit
+REDDIT_SUB_SHARE = 0.25  # e dos subreddits de onde vieram os posts que você curtiu/salvou
+REDDIT_MAX_SHARE = 0.35  # no máx. isso de cada lote do feed vem do Reddit
+REDDIT_MAX_PER_SUB = 5   # e no máx. isso de um mesmo subreddit por lote
+
+
 def pick_queries(c, k=2):
     """Escolhe as próximas buscas, equilibrando os temas: tema forte busca mais, mas tema que já tem
     muito candidato guardado espera a vez; sempre entra também uma busca de exploração de vez em quando."""
@@ -434,12 +441,38 @@ def pick_queries(c, k=2):
     if explore:
         total = sum(cands.values()) or 1.0
         cands[random.choice(explore[:20])] = max(total * 0.3, 0.5)
+    reddit_on = reddit.connected()
+    if reddit_on:
+        # Nome das suas coleções também vira busca no Reddit (quase sempre é o nome de alguém, que tem sub).
+        cols = c.execute("SELECT c.name, COUNT(s.sig) AS n FROM collections c JOIN saves s "
+                         "ON s.collection_id=c.id GROUP BY c.id").fetchall()
+        tn = sum(r["n"] for r in cols) or 1
+        total = sum(cands.values()) or 1.0
+        for r in cols:
+            rq = reddit.TAG_PREFIX + r["name"].strip().lower()
+            if rq not in exhausted:
+                cands[rq] = cands.get(rq, 0) + total * REDDIT_COL_SHARE * r["n"] / tn
+        # Subreddits dos posts do Reddit que você curtiu/salvou: o sinal mais direto que existe.
+        subs = {}
+        for r in c.execute("SELECT data FROM pins WHERE sig LIKE 'rd!_%' ESCAPE '!' AND (status='liked' "
+                           "OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig))"):
+            sub = next((a for a in json.loads(r["data"]).get("annotations") or [] if a.startswith("r/")), None)
+            if sub:
+                subs[sub] = subs.get(sub, 0) + 1
+        sn = sum(subs.values()) or 1
+        for sub, n in subs.items():
+            if sub not in exhausted:
+                cands[sub] = cands.get(sub, 0) + total * REDDIT_SUB_SHARE * n / sn
     chosen = []
     while cands and len(chosen) < k:
         qs, ws = zip(*cands.items())
         q = random.choices(qs, weights=[max(w, 0.05) for w in ws])[0]
-        chosen.append(q)
         del cands[q]
+        # Parte das buscas pelas suas tags vai pro Reddit (subreddits dessa tag), no mesmo ranking.
+        rq = reddit.TAG_PREFIX + q
+        if reddit_on and not reddit.is_query(q) and rq not in exhausted and random.random() < REDDIT_SHARE:
+            q = rq
+        chosen.append(q)
     return chosen
 
 # ------------------------------------------------- filtro de conteúdo de IA
@@ -587,24 +620,39 @@ def unseen_count(c):
     return c.execute("SELECT COUNT(*) FROM pins WHERE shown=0 AND status=''").fetchone()[0]
 
 
+def _usable_unseen(c, target):
+    """Candidatos não vistos que o feed consegue usar. Pin do Reddit só conta até o teto dele no lote;
+    senão uma fila cheia de Reddit (que o feed não pode usar toda) pararia as buscas no Pinterest."""
+    rd = c.execute("SELECT COUNT(*) FROM pins WHERE shown=0 AND status='' AND sig LIKE 'rd!_%' ESCAPE '!'"
+                   ).fetchone()[0]
+    return unseen_count(c) - rd + min(rd, int(target * REDDIT_MAX_SHARE))
+
+
+FILL_MAX_QUERIES = 4
+
+
 def fill_pool(target, max_queries=None):
-    """Garante pelo menos `target` candidatos não vistos, buscando mais no Pinterest."""
+    """Garante pelo menos `target` candidatos não vistos: busca (Pinterest e Reddit) até chegar lá,
+    no máximo `max_queries` buscas por vez."""
     with fetch_lock:
         with db_lock, db() as c:
-            have = unseen_count(c)
-            if have >= target:
+            if _usable_unseen(c, target) >= target:
                 return
-            queries = pick_queries(c, k=max_queries or (3 if have < target / 3 else 1))
+            queries = pick_queries(c, k=max_queries or FILL_MAX_QUERIES)
         for q in queries:
-            if net.paused():
-                break
+            on_reddit = reddit.is_query(q)
+            if not on_reddit and net.paused():
+                continue
             try:
                 fetch_query(q)
             except net.Blocked as e:
-                print(f"[aviso] Pinterest pediu pausa ({e.retry_in:.0f} s); sem buscas até lá", file=sys.stderr)
-                break
+                site = "Reddit" if on_reddit else "Pinterest"
+                print(f"[aviso] {site} pediu pausa ({e.retry_in:.0f} s); sem buscas lá até então", file=sys.stderr)
             except Exception as e:
                 print(f"[aviso] busca '{q}' falhou: {e}", file=sys.stderr)
+            with db_lock, db() as c:
+                if _usable_unseen(c, target) >= target:
+                    return
 
 # ----------------------------------------------------- aprendizado visual
 
@@ -817,7 +865,8 @@ def interleave(groups):
     return [item for _, item in keyed]
 
 
-def build_feed(n, retry=True):
+def build_feed(n, retry=True, rd_used=None):
+    """rd_used: [total, {sub: n}] já usados no lote (a 2ª tentativa herda os tetos da 1ª)."""
     fill_pool(n * 2)                     # normalmente o trabalhador já deixou isso pronto
     embed_pending(limit=40, budget=3)   # o resto fica pro trabalhador em segundo plano
     with db_lock, db() as c:
@@ -853,12 +902,23 @@ def build_feed(n, retry=True):
         picked, used = [], set()
         batch = Dedup()                    # sem repetição dentro do mesmo lote
 
+        rd_total, rd_sub = (rd_used[0], rd_used[1]) if rd_used else ([0], {})
+        cap_n = n + (rd_used[2] if rd_used else 0)       # teto sobre o tamanho do lote inteiro
+
         def take(i):
             r = meta[i]
             if i in used or batch.is_dup(r["sig"], cands[i][0], r["phash"], r["emb"]):
                 return False
+            sub = r["sig"].startswith("rd_") and next(
+                (a for a in cands[i][0].get("annotations") or [] if a.startswith("r/")), "r/?")
+            # Reddit com teto por lote: não vira um feed de um subreddit só.
+            if sub and (rd_total[0] >= cap_n * REDDIT_MAX_SHARE or rd_sub.get(sub, 0) >= REDDIT_MAX_PER_SUB):
+                return False
             used.add(i)
             batch.add(r["sig"], cands[i][0], r["phash"], r["emb"])
+            if sub:
+                rd_total[0] += 1
+                rd_sub[sub] = rd_sub.get(sub, 0) + 1
             return True
 
         if topics:
@@ -897,9 +957,8 @@ def build_feed(n, retry=True):
         for p in out:
             c.execute("UPDATE pins SET shown=1 WHERE sig=?", (p["sig"],))
         res = decorate(c, out)
-        dropped = sum(f <= -0.3 for f in final)
-    if retry and dropped and len(res) < n // 2:   # a fila era quase só descarte: busca mais e tenta de novo
-        res += build_feed(n - len(res), retry=False)
+    if retry and len(res) < n // 2:   # a fila era quase só descarte (ou Reddit além do teto): busca mais e tenta de novo
+        res += build_feed(n - len(res), retry=False, rd_used=(rd_total, rd_sub, len(res)))
     wake.set()   # prepara o próximo lote enquanto você rola
     return res
 
@@ -970,9 +1029,10 @@ def collection_feed(cid, page=0):
     need = 2 if len(rows) >= 4 else 1
     qs = [p for p, n in sorted(cnt.items(), key=lambda x: -x[1])
           if n >= need and p not in muted and content_words(p) and not label_avoided(p, avoids)][:12] or [name]
+    rq = reddit.TAG_PREFIX + name.strip().lower() if name and reddit.connected() else None
     if page == 0:
         with db_lock, db() as c:
-            c.executemany("DELETE FROM queries WHERE query=? AND exhausted=1", [(q,) for q in qs])
+            c.executemany("DELETE FROM queries WHERE query=? AND exhausted=1", [(q,) for q in qs + ([rq] if rq else [])])
     got, tried = [], 0
     with fetch_lock:
         for k in range(len(qs)):
@@ -989,6 +1049,11 @@ def collection_feed(cid, page=0):
             if res:
                 tried += 1
                 got += res
+        if rq:      # + posts dos subreddits com o nome da coleção (no máx. o tanto que veio do Pinterest)
+            try:
+                got += fetch_query(rq)[:max(20, len(got))]
+            except Exception as e:
+                print(f"[aviso] Reddit '{rq}' falhou: {e}", file=sys.stderr)
     embed_sigs([p["sig"] for p in got])
     qset = set(qs)
     with db_lock, db() as c:

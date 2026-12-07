@@ -4,8 +4,14 @@ O Chrome guarda os cookies criptografados só pra ele, então quem os entrega é
 chrome-extension/: ela lê os cookies do reddit.com pela API do Chrome e manda pro PinLocal
 (POST /api/reddit/cookies, só aceito do próprio PC). Ficam em data/reddit-cookies.json.
 
-Busca que vira Reddit: "r/nome" -> posts em alta do subreddit; quando acabam, os mais votados de
-todos os tempos. (Buscar texto dentro do sub não dá: a API recusa busca com o token do site.)
+Buscas que viram Reddit:
+  r/nome        -> posts em alta do subreddit; quando acabam, os mais votados de todos os tempos
+  reddit:tag    -> o feed usa isso com as SUAS tags: a tag vira os subreddits mais relevantes
+                   (busca de subreddits, guardada por 7 dias) e os posts deles entram no ranking normal
+(Buscar posts por texto não dá: a API recusa busca de posts com o token do site, só a de subreddits.)
+
+SÓ LEITURA: daqui só saem GETs de listagem e de busca de subreddit (net.request só faz GET).
+Nada é postado, votado, inscrito ou criado na sua conta.
 Os pedidos vão pro oauth.reddit.com (a API oficial) com o token da sua sessão (cookie token_v2,
 válido ~24 h; a extensão renova). O www.reddit.com barra quem não é navegador mesmo logado.
 O ritmo, as retentativas e as pausas ficam em net.py (política própria pro reddit.com).
@@ -22,8 +28,23 @@ import net
 
 _lock = threading.Lock()
 _state = {"path": None, "cookies": {}, "updated": 0.0}
+_subs = {"path": None, "map": {}}     # tag -> {"subs": [...], "t": quando}
 
 QUERY = re.compile(r"r/([A-Za-z0-9_]{2,21})")
+TAG_PREFIX = "reddit:"
+SUBS_PER_TAG = 3
+MIN_SUBSCRIBERS = 1000
+SUBS_TTL = 7 * 86400
+# Post de propaganda ("conteúdo completo, link nos comentários", nome escrito com números pra fugir
+# de filtro): não é foto de verdade, é isca. Some do feed.
+SPAM = re.compile(r"link (?:nos|in(?: the)?) coment|link in (?:the )?comments|conte[uú]do completo|"
+                  r"full (?:video|content|set) (?:in|link)|onlyfans\.com|\bof link\b", re.I)
+LEET_NAME = re.compile(r"\b[a-z]+[0-9][a-z0-9]*[0-9][a-z]*\b", re.I)   # "L3tici4", "C4mil4"
+
+
+def _spam(d):
+    t = f"{d.get('title') or ''} {d.get('selftext') or ''}"
+    return bool(SPAM.search(t)) or len(LEET_NAME.findall(d.get("title") or "")) >= 2
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 THUMB_W = 320          # largura da miniatura usada na grade e no vetor visual
 GALLERY_MAX = 5        # fotos por galeria (senão um post de 20 fotos enche o feed sozinho)
@@ -38,6 +59,12 @@ class NotLoggedIn(RuntimeError):
 
 def configure(data_dir):
     _state["path"] = os.path.join(data_dir, "reddit-cookies.json")
+    _subs["path"] = os.path.join(data_dir, "reddit-subs.json")
+    try:
+        with open(_subs["path"], encoding="utf-8") as f:
+            _subs["map"] = json.load(f)
+    except (OSError, ValueError):
+        pass
     try:
         with open(_state["path"], encoding="utf-8") as f:
             d = json.load(f)
@@ -78,7 +105,54 @@ def status():
 
 
 def is_query(q):
-    return bool(QUERY.fullmatch((q or "").strip()))
+    q = (q or "").strip()
+    return bool(QUERY.fullmatch(q)) or (q.startswith(TAG_PREFIX) and len(q) > len(TAG_PREFIX))
+
+
+def connected():
+    return status()["connected"]
+
+
+READ_ONLY = re.compile(r"/subreddits/search|/r/[A-Za-z0-9_]{2,21}/(?:hot|top)")
+
+
+def _api_json(path, params, referer="https://www.reddit.com/"):
+    if not READ_ONLY.fullmatch(path):     # trava: nenhum outro endpoint da conta é chamado
+        raise ValueError(f"endpoint do Reddit não permitido: {path}")
+    url = f"{API}{path}?{urllib.parse.urlencode(params)}"
+    raw = net.request(url, kind="api", referer=referer, extra_headers={"Authorization": _auth_header()})
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise NotLoggedIn("o Reddit respondeu uma página em vez de JSON (sessão vencida?)") from None
+
+
+def subs_for(tag):
+    """Os subreddits que mais combinam com a tag (busca de subreddits do Reddit), com cache de 7 dias.
+    Primeiro os que têm todas as palavras da tag no nome (r/KylieJenner pra "kylie jenner")."""
+    tag = tag.strip().lower()
+    hit = _subs["map"].get(tag)
+    if hit and time.time() - hit["t"] < SUBS_TTL:
+        return hit["subs"]
+    data = _api_json("/subreddits/search", {"q": tag, "limit": 15, "include_over_18": "on", "raw_json": 1})
+    words = re.findall(r"[a-z0-9]+", tag)
+    found = []
+    for ch in (data.get("data") or {}).get("children") or []:
+        d = ch.get("data") or {}
+        name = d.get("display_name") or ""
+        if (not name or d.get("quarantine") or d.get("subreddit_type") != "public"
+                or (d.get("subscribers") or 0) < MIN_SUBSCRIBERS or "snark" in name.lower()):
+            continue
+        found.append((0 if all(w in name.lower() for w in words) else 1, len(found), name))
+    subs = [n for _, _, n in sorted(found)][:SUBS_PER_TAG]
+    with _lock:
+        _subs["map"][tag] = {"subs": subs, "t": time.time()}
+        if _subs["path"]:
+            tmp = _subs["path"] + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(_subs["map"], f, ensure_ascii=False)
+            os.replace(tmp, _subs["path"])
+    return subs
 
 
 def _auth_header():
@@ -91,14 +165,14 @@ def _auth_header():
     return "Bearer " + tok
 
 
-def _listing_url(query, listing, after):
+def _listing(query, listing, after):
     sub = QUERY.fullmatch(query.strip()).group(1)
-    params = {"limit": 50, "raw_json": 1}
+    params = {"limit": 25, "raw_json": 1}   # ~o mesmo que uma página do Pinterest
     if listing == "top":
         params["t"] = "all"
     if after:
         params["after"] = after
-    return f"{API}/r/{sub}/{listing}?{urllib.parse.urlencode(params)}", f"https://www.reddit.com/r/{sub}/"
+    return f"/r/{sub}/{listing}", params, f"https://www.reddit.com/r/{sub}/"
 
 
 def _pick(variants, want=THUMB_W):
@@ -143,7 +217,7 @@ def _base(d, sig, thumb, image, w, h, video=None, duration=None):
 
 def _clean(d):
     """Um post -> lista de pins (galeria vira um pin por foto). Posts sem imagem/vídeo somem."""
-    if d.get("stickied") or d.get("promoted") or d.get("removed_by_category"):
+    if d.get("stickied") or d.get("promoted") or d.get("removed_by_category") or _spam(d):
         return []
     pid = d.get("id")
     if not pid:
@@ -181,16 +255,24 @@ def _clean(d):
 
 def search(query, cursor=None):
     """Mesmo contrato do pinterest.search: (pins, próximo_cursor). cursor None => acabou.
-    O cursor é "listagem:after" (ex.: "hot:t3_abc"); no fim da hot, segue pela top."""
+    r/nome: cursor "listagem:after" (ex.: "hot:t3_abc"); no fim da hot, segue pela top.
+    reddit:tag: cursor "i|listagem:after", i = qual dos subreddits da tag; no fim de um, vai pro próximo."""
+    query = query.strip()
+    if query.startswith(TAG_PREFIX):
+        subs = subs_for(query[len(TAG_PREFIX):])
+        i, _, inner = (cursor or "0|").partition("|")
+        i = int(i) if i.isdigit() else 0
+        if i >= len(subs):
+            return [], None
+        pins, nxt = search("r/" + subs[i], inner or None)
+        if nxt:
+            return pins, f"{i}|{nxt}"
+        return pins, (f"{i + 1}|" if i + 1 < len(subs) else None)
     listing, _, after = (cursor or "hot:").partition(":")
     if listing not in LISTINGS:
         listing, after = "hot", ""
-    url, referer = _listing_url(query, listing, after)
-    raw = net.request(url, kind="api", referer=referer, extra_headers={"Authorization": _auth_header()})
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        raise NotLoggedIn("o Reddit respondeu uma página em vez de JSON (sessão vencida?)") from None
+    path, params, referer = _listing(query, listing, after)
+    data = _api_json(path, params, referer)
     data = (data or {}).get("data") or {}
     pins = []
     for ch in data.get("children") or []:
