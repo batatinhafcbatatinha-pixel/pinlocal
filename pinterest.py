@@ -65,6 +65,16 @@ def video_url(p):
     return None
 
 
+def video_duration(p):
+    """Duração do vídeo em segundos (o Pinterest manda em ms em cada item do video_list), ou None."""
+    for vl in _video_lists(p):
+        for v in vl.values():
+            d = (v or {}).get("duration")
+            if isinstance(d, (int, float)) and d > 0:
+                return round(d / 1000)
+    return None
+
+
 def _is_video(p):
     if p.get("videos") or p.get("is_video") or _video_lists(p):
         return True
@@ -101,6 +111,7 @@ def _clean(p):
         "id": str(p.get("id") or ""),
         "video": video_url(p),          # MP4 tocável no navegador (None se não for vídeo / não veio na busca)
         "is_video": _is_video(p),
+        "duration": video_duration(p),
     }
 
 

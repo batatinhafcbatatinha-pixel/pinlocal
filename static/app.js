@@ -108,9 +108,21 @@ function hoverPlay(el, p, opts) {
     v = document.createElement("video");
     Object.assign(v, { src, muted: true, loop: true, playsInline: true, autoplay: true });
     v.className = "preview";
+    v.addEventListener("loadedmetadata", () => noteDuration(p, v.duration), { once: true });
     wrap.insertBefore(v, $(".badges", wrap));
   });
   wrap.addEventListener("mouseleave", () => { on = false; if (v) { v.remove(); v = null; } });
+}
+
+// "1:05" / "12:30" / "1:02:03"
+function fmtDuration(s) {
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+// Pin antigo sem duração: usa a do próprio vídeo quando ele carrega.
+function noteDuration(p, d) {
+  if (!p.duration && isFinite(d) && d > 0) { p.duration = Math.round(d); repaint(p); }
 }
 
 function paint(el, p) {
@@ -121,7 +133,7 @@ function paint(el, p) {
   const badges = $(".badges", el);
   if (badges) {
     const n = (p.saved_in || []).length;
-    badges.innerHTML = (isVideo(p) ? `<span class="badge video">▶ Vídeo</span>` : "")
+    badges.innerHTML = (isVideo(p) ? `<span class="badge video">▶ ${p.duration ? fmtDuration(p.duration) : "Vídeo"}</span>` : "")
       + (n ? `<span class="badge saved">Salvo${n > 1 ? ` (${n})` : ""}</span>` : "");
   }
 }
@@ -250,6 +262,7 @@ function openPin(p, opts = {}) {
       if (!vsrc || !pic || !m.contains(pic)) return;
       const v = document.createElement("video");
       Object.assign(v, { src: vsrc, controls: true, autoplay: true, loop: true, playsInline: true, poster: opts.local ? src : p.thumb });
+      v.addEventListener("loadedmetadata", () => noteDuration(p, v.duration), { once: true });
       pic.replaceChildren(v);
       const a = $("[data-orig]", m);
       if (a) { a.href = vsrc; a.textContent = "Abrir vídeo"; }

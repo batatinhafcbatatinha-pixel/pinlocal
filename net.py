@@ -83,13 +83,21 @@ API_HOST = "www.pinterest.com"
 POLICIES = {
     API_HOST: Policy(interval=2.0, jitter=1.2, concurrency=1, per_hour=450, per_day=3500,
                      connect=8, read=20, max_interval=20.0, bg_share=0.7, human_pause=0.06),
+    "www.reddit.com": Policy(interval=2.0, jitter=1.0, concurrency=1, per_hour=500, per_day=4000,
+                             connect=8, read=20, max_interval=30.0, bg_share=0.7),
     "cdn": Policy(interval=0.12, jitter=0.15, concurrency=4, per_hour=8000, per_day=60000,
                   connect=6, read=25, max_interval=10.0, bg_share=0.9),
 }
 
 
+def _site(key):
+    return "O Reddit" if "reddit" in key else "O Pinterest"
+
+
 def policy_key(host):
-    return API_HOST if host.endswith("pinterest.com") else "cdn"
+    if host.endswith("pinterest.com"):
+        return API_HOST
+    return "www.reddit.com" if host.endswith("reddit.com") else "cdn"
 
 
 # --------------------------------------------------------------- prioridade
@@ -147,7 +155,7 @@ class Limiter:
                     now = time.time()
                     q = self._quota_wait(bg, now)
                     if q > 0:
-                        raise Blocked("Limite de pedidos ao Pinterest atingido por agora "
+                        raise Blocked(f"Limite de pedidos ao {_site(self.key)[2:]} atingido por agora "
                                       "(proteção contra bloqueio).", q)
                     gap = self.next_at - now
                     busy = self.active >= self.pol.concurrency
@@ -155,7 +163,7 @@ class Limiter:
                     if gap <= 0 and not busy and not yield_to_fg:
                         break
                     if now + max(gap, 0) > deadline:
-                        raise TimeoutError("fila de pedidos ao Pinterest está longa; tente de novo")
+                        raise TimeoutError(f"fila de pedidos ao {_site(self.key)[2:]} está longa; tente de novo")
                     self.cond.wait(timeout=min(max(gap, 0.05), 1.0) if gap > 0 else 0.5)
                 self.active += 1
                 step = self.cur + random.uniform(0, self.pol.jitter)
@@ -214,12 +222,13 @@ class Breaker:
         with self.lock:
             now = time.time()
             if now < self.open_until:
-                raise Blocked("O Pinterest pediu uma pausa; o PinLocal vai esperar antes de tentar de novo.",
+                site = "O Reddit" if "reddit" in self.key else "O Pinterest"
+                raise Blocked(f"{site} pediu uma pausa; o PinLocal vai esperar antes de tentar de novo.",
                               self.open_until - now)
             if self.open_until:
                 # meia-abertura: um pedido de teste passa; se ele sumir (erro estranho), outro tenta depois de 60 s
                 if self.probing and now - self.probe_at < 60:
-                    raise Blocked("Testando se o Pinterest já liberou…", 5)
+                    raise Blocked(f"Testando se {_site(self.key).lower()} já liberou…", 5)
                 self.probing, self.probe_at = True, now
 
     def success(self):
@@ -446,7 +455,11 @@ def _headers(kind, host, referer):
     chrome = "sec-ch-ua" in prof
     if chrome:
         h.update({k: v for k, v in prof.items() if k.startswith("sec-ch")})
-    if kind == "api":
+    if kind == "api" and host.endswith("reddit.com"):
+        # Reddit: a sessão (cookies) vem do reddit.py via extra_headers; nada do Pinterest vai junto.
+        h.update({"Accept": "application/json, text/plain, */*", "Referer": referer or "https://www.reddit.com/",
+                  "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"})
+    elif kind == "api":
         h.update({"Accept": "application/json, text/javascript, */*, q=0.01",
                   "X-Requested-With": "XMLHttpRequest",
                   "Referer": referer or "https://www.pinterest.com/",
@@ -464,7 +477,8 @@ def _headers(kind, host, referer):
     else:  # imagem / vídeo do CDN
         video = kind == "video"
         h.update({"Accept": "*/*" if video else "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                  "Referer": "https://www.pinterest.com/",
+                  "Referer": "https://www.reddit.com/" if host.endswith(("redd.it", "reddit.com"))
+                  else "https://www.pinterest.com/",
                   "Sec-Fetch-Dest": "video" if video else "image", "Sec-Fetch-Mode": "no-cors",
                   "Sec-Fetch-Site": "cross-site"})
         if video:
@@ -589,13 +603,13 @@ def request(url, kind="api", referer=None, extra_headers=None, dest=None, deadli
             attempt += 1
             if brk.failure(blocked):
                 _drop(tmp)
-                raise Blocked("O Pinterest pediu uma pausa; o PinLocal vai esperar antes de tentar de novo.",
+                raise Blocked(f"{_site(key)} pediu uma pausa; o PinLocal vai esperar antes de tentar de novo.",
                               max(0.0, brk.open_until - time.time())) from e
             timeouts = isinstance(e, (socket.timeout, TimeoutError))
             if attempt > (min(retries, 2) if timeouts else retries):   # servidor lento: insistir só piora
                 _drop(tmp)
                 if timeouts:
-                    raise TimeoutError(f"o Pinterest não respondeu a tempo ({attempt} tentativas)") from e
+                    raise TimeoutError(f"{_site(key).lower()} não respondeu a tempo ({attempt} tentativas)") from e
                 raise
             # espera exponencial com "full jitter"; respeita Retry-After
             wait = random.uniform(0, min(30.0 if bg else 8.0, (2.0 if blocked else 0.6) * 2 ** attempt))
@@ -603,8 +617,8 @@ def request(url, kind="api", referer=None, extra_headers=None, dest=None, deadli
             if time.time() + wait + min(pol.read, 10) > deadline:   # não começa tentativa que estoura o prazo
                 _drop(tmp)
                 if blocked:
-                    raise Blocked("O Pinterest está limitando os pedidos; tente de novo daqui a pouco.", wait) from e
-                raise TimeoutError(f"o Pinterest não respondeu a tempo ({type(e).__name__})") from e
+                    raise Blocked(f"{_site(key)} está limitando os pedidos; tente de novo daqui a pouco.", wait) from e
+                raise TimeoutError(f"{_site(key).lower()} não respondeu a tempo ({type(e).__name__})") from e
             time.sleep(wait)
             continue
         lim.release()

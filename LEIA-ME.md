@@ -46,6 +46,26 @@ também aparecem, e ~20% são recomendações fora dos seus temas que combinam c
 
 **Vídeos:** pins de vídeo tocam no app (prévia ao passar o mouse, player ao abrir) e são salvos como .mp4.
 
+## Reddit
+
+Busque ou adicione como tema `r/nome` (ex.: `r/beach`) para pins de um subreddit: primeiro os
+posts em alta, depois os mais votados de sempre. Fotos, galerias (até 5 fotos por post, uma por pin)
+e vídeos entram no mesmo feed, com o mesmo gosto e as mesmas coleções. Vídeo do Reddit toca sem som
+(o som vem num arquivo à parte). Buscar texto dentro do subreddit não dá: a API recusa.
+
+O Reddit não deixa ler sem login, e o Chrome não deixa programa de fora ler os cookies dele.
+Por isso a sessão vem por uma extensão pequena, só deste PC:
+
+1. No Chrome com a conta Batatinha, abra `chrome://extensions` e ligue o **Modo do desenvolvedor**.
+2. **Carregar sem compactação** → escolha a pasta `chrome-extension/` do PinLocal.
+3. Entre no reddit.com nesse perfil (se ainda não estiver logado).
+
+A extensão manda os cookies do reddit.com para o PinLocal ao abrir o Chrome, a cada 30 min e
+quando a sessão muda. Os pedidos vão para a API oficial (`oauth.reddit.com`) com o token da sua
+sessão, que vale ~24 h; perto de vencer, a extensão abre o reddit.com em segundo plano para pegar
+outro (precisa do Chrome aberto de vez em quando). O servidor só aceita isso do próprio PC e guarda em `data/reddit-cookies.json`.
+`/api/reddit/status` mostra se está conectado.
+
 ## Bom saber
 - Usa endpoints internos (não oficiais) do site do Pinterest. Se a busca parar de funcionar um dia, o ajuste é em `pinterest.py`.
 - Toda a rede passa por `net.py`, feito pra não ter seu IP limitado nem travar:

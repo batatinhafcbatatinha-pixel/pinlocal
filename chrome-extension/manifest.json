@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "PinLocal: sessão do Reddit",
+  "version": "1.1",
+  "description": "Manda os cookies do reddit.com deste perfil pro PinLocal rodando neste PC (127.0.0.1:8765). Nada sai do computador.",
+  "permissions": ["cookies", "alarms"],
+  "host_permissions": ["https://*.reddit.com/*", "http://127.0.0.1:8765/*"],
+  "background": { "service_worker": "background.js" }
+}

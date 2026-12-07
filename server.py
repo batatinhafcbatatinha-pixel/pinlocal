@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlparse, unquote
 
 import net
 import pinterest
+import reddit
 import visual
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +37,7 @@ os.makedirs(COLL_DIR, exist_ok=True)
 os.makedirs(POSTER_DIR, exist_ok=True)
 VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v")
 net.configure(os.path.join(DATA, "rede.json"))   # pausas pedidas pelo Pinterest valem mesmo após reiniciar
+reddit.configure(DATA)                            # sessão do Reddit mandada pela extensão do Chrome
 db_lock = threading.RLock()
 fetch_lock = threading.Lock()
 
@@ -528,7 +530,11 @@ class Dedup:
         out = set()
         for u in (pin.get("video"), pin.get("image")):
             if u:
-                out.add(os.path.basename(urlparse(u).path))   # mesmo arquivo em outra resolução
+                pu = urlparse(u)
+                if pu.hostname == "v.redd.it":   # todo vídeo do Reddit se chama CMAF_720.mp4: o id é a pasta
+                    out.add("v.redd.it" + os.path.dirname(pu.path))
+                else:
+                    out.add(os.path.basename(pu.path))   # mesmo arquivo em outra resolução
         return out
 
     def add(self, sig, pin, phash, emb):
@@ -557,7 +563,8 @@ def fetch_query(query):
         row = c.execute("SELECT bookmark, exhausted FROM queries WHERE query=?", (query,)).fetchone()
     if row and row["exhausted"]:
         return []
-    pins, nxt = pinterest.search(query, row["bookmark"] if row else None)
+    source = reddit if reddit.is_query(query) else pinterest    # "r/nome" busca no Reddit
+    pins, nxt = source.search(query, row["bookmark"] if row else None)
     now = time.time()
     with db_lock, db() as c:
         c.execute("INSERT INTO queries(query,bookmark,exhausted,last_used) VALUES(?,?,?,?) "
@@ -810,7 +817,7 @@ def interleave(groups):
     return [item for _, item in keyed]
 
 
-def build_feed(n):
+def build_feed(n, retry=True):
     fill_pool(n * 2)                     # normalmente o trabalhador já deixou isso pronto
     embed_pending(limit=40, budget=3)   # o resto fica pro trabalhador em segundo plano
     with db_lock, db() as c:
@@ -836,7 +843,9 @@ def build_feed(n):
             meta = [x for f, x in zip(flags, meta) if not f]
         final = taste_scores(c, cands, weights)
         for i, f in enumerate(final):
-            if f <= -1:                    # tags/visual parecidos demais com o que você marcou "mostrar menos"
+            # Parecido demais com algo que você rejeitou: sai da fila. Se ficasse, contaria como "não visto"
+            # e o fill_pool acharia que tem candidatos de sobra, até a fila ser só disso e o feed vir vazio.
+            if f <= -0.3:
                 c.execute("UPDATE pins SET shown=1 WHERE sig=?", (cands[i][0]["sig"],))
         order = [i for i in sorted(range(len(cands)), key=lambda i: -final[i]) if final[i] > -0.3]
 
@@ -888,6 +897,9 @@ def build_feed(n):
         for p in out:
             c.execute("UPDATE pins SET shown=1 WHERE sig=?", (p["sig"],))
         res = decorate(c, out)
+        dropped = sum(f <= -0.3 for f in final)
+    if retry and dropped and len(res) < n // 2:   # a fila era quase só descarte: busca mais e tenta de novo
+        res += build_feed(n - len(res), retry=False)
     wake.set()   # prepara o próximo lote enquanto você rola
     return res
 
@@ -1028,7 +1040,8 @@ def search_feed(query, page=0):
     with db_lock, db() as c:
         if page == 0:
             c.execute("DELETE FROM queries WHERE query=? AND exhausted=1", (query,))
-            topics = [t for t in taste_topics(c) if not (t["words"] & qwords)][:3]
+            topics = [] if reddit.is_query(query) else \
+                [t for t in taste_topics(c) if not (t["words"] & qwords)][:3]   # "r/x tema" não existe no Reddit
             combos = [(f"{query} {t['label']}", t["weight"] ** SOFTEN) for t in topics]
             for cq, _ in combos:
                 c.execute("DELETE FROM queries WHERE query=? AND exhausted=1", (cq,))
@@ -1423,6 +1436,8 @@ class Handler(BaseHTTPRequestHandler):
                     with db_lock, db() as c:
                         return self.send(200, [r["topic"] for r in c.execute(
                             "SELECT topic FROM avoid ORDER BY added")])
+                if path == "/api/reddit/status":
+                    return self.send(200, reddit.status())
                 if path == "/api/lan":
                     u = lan_url()
                     return self.send(200, {"url": u, "qr": qr_svg(u) if u else None})
@@ -1474,6 +1489,11 @@ class Handler(BaseHTTPRequestHandler):
                     os.makedirs(folder, exist_ok=True)
                     os.startfile(folder) if os.name == "nt" else None
                     return self.send(200, {"ok": True})
+                if path == "/api/reddit/cookies":
+                    # Só do próprio PC (a extensão do Chrome): cookie de sessão não pode vir pela rede.
+                    if self.client_address[0] not in ("127.0.0.1", "::1"):
+                        return self.send(403, {"error": "só pelo próprio PC"})
+                    return self.send(200, {"ok": reddit.set_cookies(b.get("cookies"))})
                 if path == "/api/interests/add":
                     t = b["topic"].strip().lower()[:80]
                     if t:
