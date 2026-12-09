@@ -95,7 +95,7 @@ def from_blob(b):
 def visual_scores(cand, pos, pos_w, neg):
     """Pontua candidatos pelo visual.
 
-    cand: (n,512)  pos: (p,512) com pesos pos_w (curtido=1, salvo=2)  neg: (q,512)
+    cand: (n,512)  pos: (p,512) com pesos pos_w (curtido=1, salvo=1.4)  neg: (q,512)
     Usa vizinhos mais próximos (não a média), porque você pode gostar de estilos bem diferentes
     entre si: um pin só precisa parecer com ALGUNS dos seus favoritos, não com a média deles.
     Retorna (score, sim_neg_max).
@@ -103,7 +103,7 @@ def visual_scores(cand, pos, pos_w, neg):
     n = len(cand)
     score = np.zeros(n, np.float32)
     if len(pos):
-        s = (cand @ pos.T) * pos_w[None, :] / pos_w.max()   # (n, p)
+        s = (cand @ pos.T) * (pos_w[None, :] / pos_w.max()) ** 0.5   # (n, p); raiz: salvo não domina tanto
         k = min(3, s.shape[1])
         score = np.sort(s, axis=1)[:, -k:].mean(axis=1)
     negmax = np.full(n, -1.0, np.float32)

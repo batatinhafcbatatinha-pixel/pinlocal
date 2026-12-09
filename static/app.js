@@ -34,6 +34,39 @@ const pins = new Map();          // sig -> pin (com status e saved_in)
 let collections = [];
 async function loadCollections() { collections = await api("/api/collections"); return collections; }
 
+// ------------------------------------------------------------ o que você vê
+// O feed aprende também com o que aparece na tela e você passa reto, e com o tempo que você fica
+// olhando um pin aberto. Nada sai do seu computador: vai só pro servidor local.
+function beacon(path, body) {
+  fetch(path, { method: "POST", keepalive: true, body: JSON.stringify(body),
+    headers: { "Content-Type": "application/json", "X-PinLocal": "1" } }).catch(() => {});
+}
+const seenQueue = new Set(), seenSent = new Set();
+function flushSeen() {
+  if (!seenQueue.size) return;
+  beacon("/api/seen", { sigs: [...seenQueue] }); seenQueue.clear();
+}
+setInterval(flushSeen, 5000);
+document.addEventListener("visibilitychange", () => { if (document.hidden) { flushSeen(); flushView(false); } else viewing && (viewing.t0 = performance.now()); });
+window.addEventListener("pagehide", () => { flushSeen(); flushView(true); });
+const seenTimers = new WeakMap();
+const seenObs = new IntersectionObserver(es => es.forEach(e => {
+  const el = e.target, sig = el.dataset.sig;
+  if (e.isIntersecting) {
+    if (!seenTimers.has(el)) seenTimers.set(el, setTimeout(() => {   // ficou 1 s na tela: viu
+      seenObs.unobserve(el);
+      if (!seenSent.has(sig)) { seenSent.add(sig); seenQueue.add(sig); }
+    }, 1000));
+  } else { clearTimeout(seenTimers.get(el)); seenTimers.delete(el); }
+}), { threshold: 0.6 });
+
+let viewing = null;   // { sig, t0, ms } do pin aberto
+function flushView(end) {
+  if (!viewing) return;
+  if (viewing.t0 != null) { viewing.ms += performance.now() - viewing.t0; viewing.t0 = null; }
+  if (end) { if (viewing.ms > 500) beacon("/api/view", { sig: viewing.sig, ms: Math.round(viewing.ms) }); viewing = null; }
+}
+
 // ------------------------------------------------------------ grade masonry
 class Grid {
   constructor(el, opts = {}) {
@@ -42,7 +75,7 @@ class Grid {
     this._onResize = () => { if (this.colCount() !== this.cols.length) this.layout(); };
     window.addEventListener("resize", this._onResize);
   }
-  destroy() { window.removeEventListener("resize", this._onResize); }
+  destroy() { window.removeEventListener("resize", this._onResize); flushSeen(); }
   colCount() { return Math.max(2, Math.floor((this.el.clientWidth || window.innerWidth) / 250)); }
   layout() {
     this.el.innerHTML = "";
@@ -84,6 +117,7 @@ function card(p, opts) {
     ${p.title ? `<div class="title">${esc(p.title)}</div>` : ""}`;
   el.addEventListener("click", e => onCardClick(e, el, p, opts));
   if (isVideo(p)) hoverPlay(el, p, opts);
+  if (!opts.local) seenObs.observe(el);
   paint(el, p);
   return el;
 }
@@ -186,8 +220,14 @@ function dismiss(el, p, msg = "Beleza, vou mostrar menos coisas assim.", undo = 
 function closePopover() { $("#popover").classList.add("hidden"); $("#backdrop").classList.add("hidden"); }
 document.addEventListener("click", e => { if (!e.target.closest("#popover") && !e.target.closest('[data-act="save"]')) closePopover(); });
 
+let lastAnchor = null;
+function placePopover(pop, r) {
+  pop.style.top = (r.bottom + window.scrollY + 6) + "px";
+  pop.style.left = Math.max(8, Math.min(r.right + window.scrollX - 280, window.innerWidth - 290)) + "px";
+}
 async function savePopover(anchor, p, excludeId) {
   const pop = $("#popover");
+  lastAnchor = anchor.getBoundingClientRect();
   await loadCollections();
   const ordered = collections.filter(c => c.id !== excludeId);   // já vem: onde salvou por último primeiro
   pop.innerHTML = `<h4>Salvar em</h4>
@@ -196,9 +236,7 @@ async function savePopover(anchor, p, excludeId) {
         <span class="tag">${(p.saved_in || []).includes(c.id) ? "Salvo ✓" : ""}</span></div>`).join("")
       || `<div class="status" style="padding:10px">${excludeId ? "Nenhuma outra coleção" : "Nenhuma coleção ainda"}</div>`}</div>
     <form><input type="text" placeholder="Nova coleção" required><button class="primary">Criar</button></form>`;
-  const r = anchor.getBoundingClientRect();
-  pop.style.top = (r.bottom + window.scrollY + 6) + "px";
-  pop.style.left = Math.max(8, Math.min(r.right + window.scrollX - 280, window.innerWidth - 290)) + "px";
+  placePopover(pop, anchor.getBoundingClientRect());
   pop.classList.remove("hidden");
   $("#backdrop").classList.remove("hidden");
   pop.querySelectorAll(".item").forEach(it => it.onclick = () => doSave(p, { collection_id: Number(it.dataset.id) }));
@@ -223,16 +261,56 @@ async function doSave(p, target) {
     await loadCollections();
     const name = (collections.find(c => c.id === Number(r.collection_id)) || {}).name || "coleção";
     toast(`Salvo em “${name}”`);
+    if (r.ask_focus && !localStorage.noFocusAsk) focusPrompt(p);
   } catch (err) { toast("Não deu pra salvar: " + err.message); }
 }
 
+// ------------------------------------------------- o que te chamou atenção?
+const VISUAL = "__visual__";
+async function focusPanel(box, p, { prompt = false, done = () => {} } = {}) {
+  let f;
+  try { f = await api(`/api/focus?sig=${encodeURIComponent(p.sig)}`); } catch (err) { return toast(err.message); }
+  if (f.options.length < 1) { box.innerHTML = `<div class="muted">Esse pin não tem tags pra escolher.</div>`; return; }
+  const chosen = new Set(f.chosen);
+  const chip = (t, label) => `<span class="fchip${chosen.has(t) ? " on" : ""}" data-t="${esc(t)}">${esc(label)}</span>`;
+  box.innerHTML = `<h4>O que te chamou atenção?</h4>
+    <div class="muted fhint">Opcional. Escolha uma ou mais: o feed passa a buscar mais disso${prompt ? "" : ", e o resto desse pin quase não conta"}.</div>
+    <div class="fchips">${chip(VISUAL, "✨ O visual em geral")}${f.options.map(t => chip(t, t)).join("")}</div>
+    <div class="facts"><button class="primary" data-ok>Pronto</button>
+      ${prompt ? `<button data-skip>Agora não</button><button class="ghost" data-never>Não perguntar mais</button>`
+        : f.chosen.length ? `<button data-clear>Limpar</button>` : ""}</div>`;
+  box.onclick = async e => {
+    e.stopPropagation();
+    const c = e.target.closest("[data-t]");
+    if (c) { const t = c.dataset.t; chosen.has(t) ? chosen.delete(t) : chosen.add(t); c.classList.toggle("on"); return; }
+    if (e.target.closest("[data-never]")) { localStorage.noFocusAsk = "1"; toast("Beleza. Dá pra responder pelo pin aberto quando quiser."); return done(); }
+    if (e.target.closest("[data-skip]")) return done();
+    const clear = e.target.closest("[data-clear]");
+    if (clear || e.target.closest("[data-ok]")) {
+      try { await api("/api/focus", { sig: p.sig, terms: clear ? [] : [...chosen] }); }
+      catch (err) { return toast(err.message); }
+      toast(clear ? "Escolha apagada" : chosen.size ? "Anotado: vou buscar mais disso" : "Ok");
+      done();
+    }
+  };
+}
+function focusPrompt(p) {
+  const pop = $("#popover");
+  pop.innerHTML = `<div class="focus"></div>`;
+  if (lastAnchor) placePopover(pop, lastAnchor);
+  pop.classList.remove("hidden");
+  focusPanel($(".focus", pop), p, { prompt: true, done: closePopover });
+}
+
 // ------------------------------------------------------------ modal do pin
-function closeModal() { $("#modal").classList.add("hidden"); $("#modal").innerHTML = ""; }
+function closeModal() { flushView(true); $("#modal").classList.add("hidden"); $("#modal").innerHTML = ""; }
 $("#modal").addEventListener("click", e => { if (e.target.id === "modal") closeModal(); });
 document.addEventListener("keydown", e => { if (e.key === "Escape") { closeModal(); closePopover(); } });
 
 function openPin(p, opts = {}) {
   const m = $("#modal");
+  flushView(true);
+  viewing = { sig: p.sig, t0: performance.now(), ms: 0 };
   const src = opts.local ? `/img/${p.sig}` : p.image;
   const similar = (p.annotations || []).slice(0, 2).join(" ") || p.title;
   m.innerHTML = `<div class="sheet">
@@ -245,8 +323,10 @@ function openPin(p, opts = {}) {
         <button data-a="similar">Buscar parecidos</button>
         <button data-a="ai" title="É conteúdo de IA: esconde parecidos">🤖 É IA</button>
         <button data-a="why">Por que estou vendo isso?</button>
+        <button data-a="focus" title="Diga qual parte dessa imagem você curtiu">O que chamou atenção?</button>
       </div>
       <div class="why hidden"></div>
+      <div class="focus hidden"></div>
       ${p.title ? `<h2>${esc(p.title)}</h2>` : ""}
       ${p.description ? `<p>${esc(p.description)}</p>` : ""}
       ${p.alt ? `<div class="muted">${esc(p.alt)}</div>` : ""}
@@ -283,6 +363,12 @@ function openPin(p, opts = {}) {
     if (b.dataset.act === "save") return savePopover(b, p, opts.collectionId);
     if (b.dataset.a === "similar") { closeModal(); return go("/?q=" + encodeURIComponent(similar)); }
     if (b.dataset.a === "why") return showWhy($(".why", m), p);
+    if (b.dataset.a === "focus") {
+      const box = $(".focus", m);
+      if (!box.classList.contains("hidden")) return box.classList.add("hidden");
+      box.classList.remove("hidden");
+      return focusPanel(box, p, { done: () => box.classList.add("hidden") });
+    }
     if (b.dataset.a === "ai") {
       if (await setAI(p, !p.ai)) {
         sync();
@@ -328,10 +414,14 @@ async function showWhy(box, p) {
   const sim = w.similar;
   box.innerHTML = `
     ${sim ? `<div class="wsim"><img referrerpolicy="no-referrer" src="${esc(sim.src)}" alt="">
-      <div><b>Imagem ${esc(sim.label)}</b> com uma que você ${sim.saved ? "salvou" : "curtiu"}
+      <div><b>Imagem ${esc(sim.label)}</b> com uma que você ${esc(sim.how || (sim.saved ? "salvou" : "curtiu"))}
       <span class="muted">(${Math.round(sim.sim * 100)}%)</span>${sim.title ? `<br><span class="muted">${esc(sim.title)}</span>` : ""}</div></div>`
       : `<div class="muted">Ainda sem comparação visual pra esse pin.</div>`}
-    ${w.topic ? `<div>Tema do seu feed: <b>${esc(w.topic)}</b></div>` : `<div>Fora dos seus temas (exploração)</div>`}
+    ${w.probe ? `<div class="wsim">${w.probe.src ? `<img referrerpolicy="no-referrer" src="${esc(w.probe.src)}" alt="">` : ""}
+      <div><b>Teste:</b> você ${w.probe.saved ? "salvou" : "curtiu"} essa imagem${w.probe.title ? ` (“${esc(w.probe.title)}”)` : ""}.
+      Esse pin veio da tag <b>${esc(w.probe.term)}</b> sozinha, pra ver se era isso que te interessou.</div></div>`
+      : w.topic ? `<div>Tema do seu feed: <b>${esc(w.topic)}</b></div>` : `<div>Fora dos seus temas (exploração)</div>`}
+    ${w.rate ? `<div class="muted">Você interage com esse tipo de vaga ${w.rate >= 1.1 ? "mais" : w.rate <= 0.9 ? "menos" : "mais ou menos"} que a média (×${w.rate})</div>` : ""}
     ${w.query ? `<div class="muted">Veio da busca “${esc(w.query)}”</div>` : ""}
     ${aiLine(w.ai)}
     ${w.avoided.length ? `<div class="neg-note">Tem tema que você marcou pra mostrar menos: <b>${w.avoided.map(esc).join(", ")}</b></div>` : ""}
@@ -532,8 +622,10 @@ async function profileModal() {
   const groups = (p.groups || []).map(g => `<div class="term"><span>${g.phrases.map(esc).join(" · ")}</span>
       <span class="muted">${g.size} fotos</span></div>`).join("");
   m.innerHTML = `<div class="profile"><button class="ghost" data-x style="float:right;margin:-6px -6px 0 0">✕</button><h2>O que o algoritmo aprendeu</h2>
-    <p class="muted">Além do visual, conta as tags das imagens que você curtiu (+1), salvou (+2) ou marcou como "mostrar menos" (−1,5).
-    O que você fez há ${p.half_life} dias vale metade (o gosto muda); nunca menos que 20%.
+    <p class="muted">Além do visual, conta as tags das imagens que você curtiu (+1), salvou (+1,4), abriu e ficou olhando (+0,3 a +0,5)
+    ou marcou como "mostrar menos" (−1,5). Se você disse o que te chamou atenção num pin, as tags escolhidas valem quase o dobro
+    e as outras dele quase nada; se não disse, o feed testa cada tag sozinha e aprende pelo que você faz.
+    Tema que você vê e passa reto ganha menos espaço. O que você fez há ${p.half_life} dias vale metade (o gosto muda); nunca menos que 20%.
     Tag sem sentido? Clique no × pra apagar ela do seu gosto.</p>
     ${visualBox(p.visual)}
     <p><b>Filtro de IA</b><br><span class="muted">O Pinterest só filtra IA pra quem está logado, então o PinLocal filtra sozinho:

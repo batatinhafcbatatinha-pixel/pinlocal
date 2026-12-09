@@ -28,15 +28,30 @@ Qualquer aparelho no seu Wi-Fi consegue abrir o site, o que é ok numa rede de c
 ao mesmo tempo. Imagens quase iguais a algo que você rejeitou somem. Começa a valer depois de 2 curtidas ou salvamentos.
 
 **Pelas tags (apoio):** o Pinterest marca cada imagem com tags (ex.: "minimal editorial typography").
-Curtir soma +1, salvar +2 e "mostrar menos" −1,5 às tags e palavras do pin. As tags com mais peso
-viram as próximas buscas, e é assim que pins novos chegam até o filtro visual.
+Curtir soma +1, salvar +1,4, abrir o pin e ficar olhando (3 s ou mais) +0,3 a +0,5, e "mostrar menos" −1,5
+às tags e palavras do pin. As tags com mais peso viram as próximas buscas, e é assim que pins novos chegam
+até o filtro visual.
 
-Ordem final: 65% visual + 35% tags + uma pitada de aleatoriedade pra não ficar repetitivo.
+Ordem final: 80% visual + 20% tags + uma pitada de aleatoriedade pra não ficar repetitivo.
+
+**O que te chamou atenção?** Uma foto pode ser salva por motivos bem diferentes (a pessoa, a roupa, o
+lugar, o visual). Ao salvar, o app às vezes pergunta isso (opcional; com o tempo pergunta menos, e dá pra
+responder quando quiser pelo pin aberto). As tags escolhidas valem quase o dobro e as outras daquele pin
+quase nada; escolher só tags faz a imagem dele pesar menos no gosto visual.
+
+**Testes:** sem resposta, o feed descobre sozinho. Depois de curtir ou salvar um pin com várias tags,
+os próximos lotes trazem alguns pins buscados por *cada* tag dele sozinha (~10% do lote). A tag cujos pins
+você curte, salva ou abre ganha peso naquele pin; a que você vê e passa reto (ou rejeita) perde. O
+"Por que estou vendo isso?" mostra quando um pin é teste.
+
+**O que você vê e passa reto também conta:** o app anota quais pins ficaram na tela e de qual tema cada um
+veio. Tema que você vê e ignora mais que a média ganha menos vagas; tema com que você interage, mais
+(entre 0,6× e 1,5×, e só depois de uns 60 pins vistos). O mesmo vale pra fatia de exploração.
 Um trabalhador em segundo plano deixa o próximo lote buscado e analisado enquanto você rola a página.
 
 **Variedade:** as tags que você curte viram *temas* (tags parecidas se juntam, ex.: "gym" e "gym workout").
-O feed reparte as vagas: o tema que você mais curte ganha mais espaço (no máximo ~45%), os outros temas
-também aparecem, e ~20% são recomendações fora dos seus temas que combinam com seu gosto. Tudo intercalado.
+O feed reparte as vagas: o tema que você mais curte ganha mais espaço (no máximo ~30%), os outros temas
+também aparecem, e ~30% são recomendações fora dos seus temas que combinam com seu gosto. Tudo intercalado.
 
 **Busca:** ao buscar, primeiro vêm resultados do termo combinado com seus temas mais fortes
 (ex.: "michael jackson" + academia, + praia), depois os resultados normais, levemente ordenados pelo seu gosto.
