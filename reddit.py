@@ -212,6 +212,8 @@ def _base(d, sig, thumb, image, w, h, video=None, duration=None):
         "is_video": bool(video),
         "duration": duration,
         "source": "reddit",
+        "pinner": d.get("author") or "",
+        "reactions": int(d.get("score") or 0),
     }
 
 

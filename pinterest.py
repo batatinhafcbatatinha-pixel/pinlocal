@@ -95,6 +95,13 @@ def _clean(p):
     title = (p.get("grid_title") or p.get("title") or "").strip()
     if re.fullmatch(r"[0-9a-fA-F-]{16,}|IMG_?\d+|\d+", title):  # nomes de arquivo, não títulos
         title = ""
+    b = p.get("board") or {}
+    board = {"id": str(b["id"]), "name": (b.get("name") or "").strip(), "url": b["url"]} \
+        if isinstance(b, dict) and b.get("id") and b.get("url") else None
+    pinner = p.get("pinner") or (b.get("owner") if isinstance(b, dict) else None) or {}
+    pinner_name = (pinner.get("username") or pinner.get("id") or "") if isinstance(pinner, dict) else ""
+    rc = p.get("reaction_counts") or {}
+    reactions = sum(int(v) for v in rc.values() if isinstance(v, (int, float))) if isinstance(rc, dict) else 0
     return {
         "sig": sig,
         "title": title,
@@ -112,21 +119,60 @@ def _clean(p):
         "video": video_url(p),          # MP4 tocável no navegador (None se não for vídeo / não veio na busca)
         "is_video": _is_video(p),
         "duration": video_duration(p),
+        "board": board,
+        "pinner": pinner_name,
+        "reactions": reactions,
     }
+
+
+_guides = {}   # query -> [guide_term, ...] (guias de busca relacionados do Pinterest)
+
+
+def last_guides(query):
+    return list(_guides.get(query, ()))
 
 
 def search(query, bookmark=None, page_size=25):
     """Retorna (pins, próximo_bookmark). bookmark=None => fim dos resultados."""
+    if query.startswith("board:"):
+        _, _, rest = query.partition(":")
+        bid, _, burl = rest.partition("|")
+        return board_feed(bid, burl, bookmark=bookmark, page_size=page_size)
     opts = {"query": query, "scope": "pins", "rs": "typed", "page_size": page_size}
     if bookmark:
         opts["bookmarks"] = [bookmark]
     src = "/search/pins/?" + urllib.parse.urlencode({"q": query, "rs": "typed"})
     rr = _get("BaseSearchResource", opts, src)["resource_response"]
     data = rr.get("data") or {}
+    if isinstance(data, dict) and data.get("rankedGuides"):
+        gs = [g.get("term").strip().lower() for g in data["rankedGuides"] if isinstance(g, dict) and g.get("term")]
+        if gs:
+            _guides[query] = gs
     results = data.get("results", []) if isinstance(data, dict) else data
     pins = []
     for x in results or []:
         if x.get("type") == "pin":
+            c = _clean(x)
+            if c and not c["promoted"]:
+                pins.append(c)
+    nxt = rr.get("bookmark")
+    if not nxt or nxt == "-end-" or not pins:
+        nxt = None
+    return pins, nxt
+
+
+def board_feed(board_id, board_url, bookmark=None, page_size=25):
+    """Busca pins de um board específico do Pinterest (grafo pin -> board -> pins)."""
+    if not board_id or not board_url:
+        return [], None
+    opts = {"board_id": str(board_id), "board_url": board_url, "page_size": page_size}
+    if bookmark:
+        opts["bookmarks"] = [bookmark]
+    rr = _get("BoardFeedResource", opts, board_url, handler="www/[username]/[slug].js")["resource_response"]
+    results = rr.get("data") or []
+    pins = []
+    for x in results if isinstance(results, list) else []:
+        if isinstance(x, dict) and x.get("type") == "pin":
             c = _clean(x)
             if c and not c["promoted"]:
                 pins.append(c)

@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS saves (
 CREATE TABLE IF NOT EXISTS focus (sig TEXT, term TEXT, at REAL, PRIMARY KEY (sig, term));  -- "o que te chamou atenção"
 CREATE TABLE IF NOT EXISTS probes (sig TEXT, term TEXT, created REAL, done INTEGER DEFAULT 0,
   PRIMARY KEY (sig, term));                                     -- testes: qual parte do pin você curtiu?
+CREATE TABLE IF NOT EXISTS guides (parent TEXT, guide TEXT, added REAL, PRIMARY KEY (parent, guide));
 """
 
 
@@ -114,7 +115,8 @@ WORD_FACTOR = 0.35
 def features(pin):
     phrases = set(pin.get("annotations") or [])
     words = set()
-    text = [pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:300]]
+    bname = (pin.get("board") or {}).get("name") or ""
+    text = [pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:300], bname]
     for t in list(phrases) + text:
         for w in re.findall(r"[a-zà-ÿ]{3,}", t.lower()):
             if w not in STOP:
@@ -124,7 +126,11 @@ def features(pin):
 
 HALF_LIFE_DAYS = 90     # curtida/salvo de 90 dias atrás vale metade...
 MIN_DECAY = 0.2         # ... mas nunca menos que 20%
+SESSION_HOURS = 12      # janela de intenção de curto prazo (sessão atual)
+SESSION_HALF_HOURS = 3.0
+SESSION_MAX = 16
 _wcache = {"key": None, "t": 0.0, "w": {}}
+_idfcache = {"key": None, "p": {}, "w": {}}
 
 
 def decay(ts, now=None):
@@ -132,6 +138,15 @@ def decay(ts, now=None):
         return 1.0
     age = max(0.0, ((now or time.time()) - ts) / 86400)
     return max(MIN_DECAY, 0.5 ** (age / HALF_LIFE_DAYS))
+
+
+def session_decay(ts, now=None):
+    if not ts:
+        return 0.0
+    age_h = max(0.0, ((now or time.time()) - ts) / 3600)
+    if age_h > SESSION_HOURS:
+        return 0.0
+    return 0.5 ** (age_h / SESSION_HALF_HOURS)
 
 
 def muted_terms(c):
@@ -146,7 +161,7 @@ def taste_changed():
 
 
 def _taste_key(c):
-    """Muda sempre que você curte, rejeita, salva, remove ou apaga uma tag (cache de 2 s;
+    """Muda sempre que você curte, rejeita, salva, remove, adiciona tema ou apaga uma tag (cache de 2 s;
     quem muda algo chama taste_changed())."""
     if time.time() - _tkey["t"] < 2:
         return _tkey["k"]
@@ -161,24 +176,81 @@ def _taste_key_now(c):
         "(SELECT COUNT(*) FROM muted), (SELECT group_concat(term) FROM muted), "
         "(SELECT COUNT(*) FROM pins WHERE ai=1), (SELECT MAX(opened_at) FROM pins), "
         "(SELECT COUNT(*) FROM focus), (SELECT MAX(at) FROM focus), "
-        "(SELECT COUNT(*) FROM pins WHERE slot LIKE 'p:%' AND seen_at IS NOT NULL)").fetchone())
+        "(SELECT COUNT(*) FROM pins WHERE slot LIKE 'p:%' AND seen_at IS NOT NULL), "
+        "(SELECT COUNT(*) FROM interests), (SELECT MAX(added) FROM interests), "
+        "(SELECT COUNT(*) FROM avoid), (SELECT MAX(added) FROM avoid)").fetchone())
 
 
 def taste_rows(c):
     """Pins que você curtiu/salvou/rejeitou (ou abriu e ficou olhando), com o peso de cada um já com
-    o decaimento."""
+    o decaimento e bônus se salvo em várias coleções."""
     now, out = time.time(), []
-    for r in c.execute("SELECT sig, data, emb, status, ai, dwell, opened_at, COALESCE(status_at, added) AS st, "
-                       "(SELECT MIN(saved_at) FROM saves s WHERE s.sig=pins.sig) AS sv FROM pins "
-                       "WHERE status!='' OR dwell>=? OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)",
+    for r in c.execute("SELECT sig, data, emb, status, ai, opens, dwell, opened_at, "
+                       "COALESCE(status_at, added) AS st, "
+                       "(SELECT COUNT(*) FROM saves s WHERE s.sig=pins.sig) AS scnt, "
+                       "(SELECT MAX(saved_at) FROM saves s WHERE s.sig=pins.sig) AS sv FROM pins "
+                       "WHERE status!='' OR dwell>=? OR opens>0 OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)",
                        (OPEN_MIN,)):
+        scnt = r["scnt"] or 0
+        save_mult = 1.0 + 0.2 * min(3, max(0, scnt - 1))
         pos = 0.0 if r["ai"] == 1 else (W_LIKE * decay(r["st"], now) if r["status"] == "liked" else 0.0) \
-            + (W_SAVE * decay(r["sv"], now) if r["sv"] else 0.0)
-        if not pos and r["status"] == "" and r["ai"] != 1 and (r["dwell"] or 0) >= OPEN_MIN:
-            pos = (W_OPEN_LONG if r["dwell"] >= OPEN_LONG else W_OPEN) * decay(r["opened_at"], now)
+            + (W_SAVE * save_mult * decay(r["sv"], now) if r["sv"] else 0.0)
+        if not pos and r["status"] == "" and r["ai"] != 1:
+            dw = r["dwell"] or 0.0
+            if dw >= OPEN_MIN:
+                pos = (W_OPEN_LONG if dw >= OPEN_LONG else W_OPEN) * decay(r["opened_at"], now)
         neg = W_DISLIKE * decay(r["st"], now) if r["status"] == "disliked" else 0.0
-        out.append((r, pos, neg))
+        # Abriu o pin e fechou em <1.2s sem curtir nem salvar: leve sinal negativo apenas pras tags
+        if not pos and not neg and (r["opens"] or 0) > 0 and (r["dwell"] or 0.0) < 1.2 and r["ai"] != 1:
+            neg = -0.2 * decay(r["opened_at"], now)
+        if pos or neg:
+            out.append((r, pos, neg))
     return out
+
+
+def session_profile(c):
+    """Intenção de curto prazo (últimas horas / últimas interações positivas):
+    retorna (vecs, weights, term_boosts)."""
+    now = time.time()
+    cutoff = now - SESSION_HOURS * 3600
+    rows = c.execute(
+        "SELECT sig, data, emb, status, ai, dwell, opened_at, COALESCE(status_at, added) AS st, "
+        "(SELECT MAX(saved_at) FROM saves s WHERE s.sig=pins.sig) AS sv "
+        "FROM pins WHERE ai!=1 AND ("
+        "  (status='liked' AND COALESCE(status_at, added) >= ?) "
+        "  OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig AND s.saved_at >= ?) "
+        "  OR (dwell >= ? AND opened_at >= ?)"
+        ")", (cutoff, cutoff, OPEN_MIN, cutoff)).fetchall()
+    items = []
+    for r in rows:
+        ts = max(r["sv"] or 0.0, (r["st"] or 0.0) if r["status"] == "liked" else 0.0,
+                 (r["opened_at"] or 0.0) if (r["dwell"] or 0.0) >= OPEN_MIN else 0.0)
+        sd = session_decay(ts, now)
+        if sd <= 0:
+            continue
+        base = (W_SAVE if r["sv"] else 0.0) + (W_LIKE if r["status"] == "liked" else 0.0)
+        if not base:
+            base = W_OPEN_LONG if (r["dwell"] or 0.0) >= OPEN_LONG else W_OPEN
+        items.append((ts, r, base * sd))
+    items.sort(key=lambda x: -x[0])
+    items = items[:SESSION_MAX]
+    vecs, wts, terms = [], [], {}
+    muted = muted_terms(c)
+    mults = term_mults(c)
+    for _, r, sw in items:
+        tm, default, vmult = mults.get(r["sig"], ({}, 1.0, 1.0))
+        if r["emb"] and visual.ENABLED:
+            vecs.append(visual.from_blob(r["emb"]))
+            wts.append(sw * vmult)
+        phrases, words = features(json.loads(r["data"]))
+        for p in phrases - muted:
+            terms["p:" + p] = terms.get("p:" + p, 0.0) + sw * tm.get(p, default)
+        for w in words - muted:
+            terms["w:" + w] = terms.get("w:" + w, 0.0) + sw * WORD_FACTOR * default
+    if visual.ENABLED and vecs:
+        np = visual.np
+        return np.stack(vecs).astype(np.float32), np.array(wts, np.float32), terms
+    return None, None, terms
 
 
 # ------------------------------------------- o que te chamou atenção?
@@ -253,63 +325,100 @@ def load_weights(c):
     return dict(w)
 
 
+def tag_idf(c):
+    """Especificidade (IDF) das tags e palavras nos seus pins vistos/positivos.
+    Tags genéricas que aparecem em tudo pesam menos que tags específicas."""
+    key = _taste_key(c)
+    if key == _idfcache["key"]:
+        return _idfcache
+    pf, wf, total = {}, {}, 0
+    for r in c.execute("SELECT data FROM pins WHERE status!='' OR seen_at IS NOT NULL "
+                       "OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig) ORDER BY added DESC LIMIT 1500"):
+        total += 1
+        phrases, words = features(json.loads(r["data"]))
+        for p in phrases:
+            pf[p] = pf.get(p, 0) + 1
+        for w in words:
+            wf[w] = wf.get(w, 0) + 1
+    denom = max(total, 10)
+    p_idf = {k: 1.0 / (1.0 + math.log1p(v / max(3.0, denom * 0.02))) for k, v in pf.items()}
+    w_idf = {k: 1.0 / (1.0 + math.log1p(v / max(4.0, denom * 0.03))) for k, v in wf.items()}
+    _idfcache.update(key=key, p=p_idf, w=w_idf)
+    return _idfcache
+
+
 def top_terms(weights, prefix="p:", positive=True, limit=80):
     items = [(k[2:], v) for k, v in weights.items() if k.startswith(prefix) and (v > 0 if positive else v < 0)]
     return sorted(items, key=lambda x: -x[1] if positive else x[1])[:limit]
 
 
-def score(pin, weights):
+def score(pin, weights, idf=None):
     phrases, words = features(pin)
-    s = sum(weights.get("p:" + p, 0) for p in phrases)
-    s += sum(weights.get("w:" + w, 0) for w in words)
+    pidf = idf["p"] if idf else {}
+    widf = idf["w"] if idf else {}
+    s = sum(weights.get("p:" + p, 0) * pidf.get(p, 1.0) for p in phrases)
+    s += sum(weights.get("w:" + w, 0) * widf.get(w, 1.0) for w in words)
     return s / math.sqrt(1 + len(phrases))
 
 
 # ------------------------------------------------- temas do seu gosto
-# As tags que você curte viram "temas" (tags parecidas se juntam: "gym", "gym workout" => um tema).
-# O feed reparte as vagas entre os temas: o que você mais curte ganha mais espaço, mas com teto,
-# os outros temas também aparecem, e uma fatia fica pra exploração (coisas fora dos seus temas
-# que mesmo assim combinam com seu gosto, pelo visual e pelas tags).
+# As tags que você curte viram "temas" (tags parecidas se juntam: "gym", "gym workout" => um tema,
+# mas nomes diferentes como "kim kardashian" e "khloe kardashian" continuam separados).
+# O feed reparte as vagas entre os temas sem deixar nenhum tema explícito de fora.
 
 GENERIC = set("""outfit outfits photo photos photography picture pictures wallpaper wallpapers art girl girls boy boys
 man men woman women aesthetics life summer winter spring autumn black white dark light vintage cute beautiful best
 new old love day night background iphone instagram quotes""".split())
-EXPLORE_SHARE = 0.3      # fatia do feed pra recomendações fora dos seus temas
-TOP_CAP = 0.3            # nenhum tema passa disso do feed, por mais que você curta
+EXPLORE_SHARE = 0.25     # fatia do feed pra recomendações fora dos seus temas
+TOP_CAP = 0.25           # nenhum tema passa disso do feed, por mais que você curta
 SOFTEN = 0.4             # achata as diferenças de peso entre temas (1 = proporcional puro)
-MAX_TOPICS = 8
+MAX_TOPICS = 40          # comporta todos os temas explícitos + principais aprendidos
 
 
 def content_words(text):
     return {w for w in re.findall(r"[a-zà-ÿ]{3,}", (text or "").lower()) if w not in STOP and w not in GENERIC}
 
 
+def _same_topic(ws1, ws2):
+    """Só junta duas tags se uma for subconjunto da outra ou tiverem sobreposição >= 50%
+    (evita juntar 'kim kardashian' com 'khloe kardashian')."""
+    if not ws1 or not ws2:
+        return False
+    if ws1 <= ws2 or ws2 <= ws1:
+        return True
+    return len(ws1 & ws2) / len(ws1 | ws2) >= 0.5
+
+
 def taste_topics(c, weights=None):
-    """Lista de temas [{label, phrases, words, weight}], do mais forte pro mais fraco."""
+    """Lista de temas [{label, phrases, words, weight, explicit}], do mais forte pro mais fraco."""
     weights = load_weights(c) if weights is None else weights
     avoids = avoid_list(c)
     cands, seen = [], set()
     for r in c.execute("SELECT topic FROM interests ORDER BY added"):
         t = r["topic"]
-        cands.append((t, 3.0 + max(weights.get("p:" + t, 0), 0)))
+        cands.append((t, 3.5 + max(weights.get("p:" + t, 0), 0), True))
         seen.add(t)
-    for term, wt in top_terms(weights):
+    for term, wt in top_terms(weights, limit=120):
         if term not in seen and not label_avoided(term, avoids) and supported(c, "p:" + term):
-            cands.append((term, wt))
-    cands.sort(key=lambda x: -x[1])
+            cands.append((term, wt, False))
+    # Explícitos têm prioridade para não ficarem de fora quando há muitos interesses
+    cands.sort(key=lambda x: (-int(x[2]), -x[1]))
     topics = []
-    for label, w in cands:
-        ws = content_words(label)
+    for label, w, is_exp in cands:
+        ws = content_words(label) or set(re.findall(r"[a-zà-ÿ0-9]{2,}", label.lower()))
         if not ws:
             continue
-        t = next((t for t in topics if t["words"] & ws), None)
+        t = next((t for t in topics if _same_topic(t["words"], ws)), None)
         if t:
             t["weight"] += w
             t["phrases"].append(label)
-            if len(ws) <= 3:
+            t["explicit"] = t["explicit"] or is_exp
+            if len(ws) <= 3 and ws <= t["words"]:
+                pass
+            elif len(ws) <= 3 and _same_topic(t["words"], ws):
                 t["words"] |= ws
-        elif len(topics) < MAX_TOPICS:
-            topics.append({"label": label, "phrases": [label], "words": set(ws), "weight": w})
+        elif is_exp or len(topics) < MAX_TOPICS:
+            topics.append({"label": label, "phrases": [label], "words": set(ws), "weight": w, "explicit": is_exp})
     topics.sort(key=lambda t: -t["weight"])
     return topics
 
@@ -348,9 +457,9 @@ def supported(c, term):
 # ------------------------------------------------ temas "mostrar menos"
 # Não somem do feed: o pin que bate com um deles só desce na ordem. Se ele também combina com um
 # tema que você quer (ou com seu gosto visual), desce bem menos.
-AVOID_ALONE = 0.35       # multiplica a nota do pin que só tem o tema indesejado
-AVOID_MIXED = 0.75       # ... que tem o tema indesejado junto com um tema/visual que você quer
-AVOID_VISUAL = 0.85      # a partir desse rank visual conta como "combina com seu gosto"
+AVOID_ALONE = 0.20       # multiplica a nota do pin que só tem o tema indesejado
+AVOID_MIXED = 0.55       # ... que tem o tema indesejado junto com um tema/visual que você quer
+AVOID_VISUAL = 0.72      # a partir desse score visual conta como "combina com seu gosto"
 
 
 def avoid_list(c, ignore=frozenset()):
@@ -408,73 +517,131 @@ def allot(topics, slots):
 
 
 def related_queries(c, topics, exhausted):
-    """Buscas de exploração: tags que você curtiu um pouco mas que não são dos seus temas,
-    ou misturas de duas palavras fortes."""
+    """Buscas de exploração: guias relacionados do Pinterest + tags secundárias + misturas."""
     tw = set().union(*(t["words"] for t in topics)) if topics else set()
     avoids = avoid_list(c)
     aw = set().union(*(ws for _, ws in avoids)) if avoids else set()
     weights = load_weights(c)
-    out = [t for t, _ in top_terms(weights)
-           if not (content_words(t) & tw) and not label_avoided(t, avoids) and supported(c, "p:" + t)]
+    guides = [r["guide"] for r in c.execute(
+        "SELECT guide FROM guides ORDER BY added DESC LIMIT 60")
+        if not label_avoided(r["guide"], avoids) and r["guide"] not in exhausted]
+    out = guides + [t for t, _ in top_terms(weights)
+                    if not (content_words(t) & tw) and not label_avoided(t, avoids) and supported(c, "p:" + t)]
     top_words = [t for t, _ in top_terms(weights, "w:", limit=30)
                  if t not in GENERIC and t not in aw and supported(c, "w:" + t)][:12]
     if len(top_words) >= 2:
         out.append(" ".join(random.sample(top_words, 2)))
-    return [q for q in out if q not in exhausted]
+    return [q for q in dict.fromkeys(out) if q not in exhausted]
 
 
-# ---------------------------------------- buscas guiadas pela imagem
-# O Pinterest não deixa visitante anônimo pedir "pins parecidos com esta foto" (os ids vêm
-# criptografados e o endpoint dá 404). Então isso é feito aqui: as fotos que você curtiu/salvou são
-# agrupadas pelo vetor visual (k-means), e cada grupo de fotos parecidas vira buscas pelas tags que
-# as fotos DELE têm em comum. Tag errada de uma foto só não entra; quem decide o que buscar é a imagem.
-VIS_CLUSTERS = 8
+# ---------------------------------------- buscas e perfil multi-interesse (PinnerSage)
+# Agrupa suas fotos curtidas/salvas em múltiplos clusters visuais preservando nichos pequenos.
+# Cada cluster ganha um centroide, peso, tags típicas e é usado tanto no ranking quanto nas buscas.
+VIS_CLUSTERS = 24
 VIS_QUERY_SHARE = 0.7    # peso dos grupos visuais na escolha das buscas, relativo aos temas por tag
-_vcache = {"key": None, "t": 0.0, "v": []}
+_vcache = {"key": None, "t": 0.0, "clusters": [], "pos": None, "pos_w": None, "neg": None, "neg_w": None}
+
+
+def visual_profile(c):
+    """Constrói e faz cache da representação multi-interesse:
+    {pos, pos_w, neg, neg_w, clusters:[{centroid, indices, weight, size, phrases, label}]}."""
+    key = _taste_key(c)
+    if key == _vcache["key"]:
+        return _vcache
+    if not visual.ENABLED:
+        _vcache.update(key=key, t=time.time(), clusters=[], pos=None, pos_w=None, neg=None, neg_w=None)
+        return _vcache
+    np = visual.np
+    mults = term_mults(c)
+    pos_rows, pos_vecs, pos_w, neg_vecs, neg_w = [], [], [], [], []
+    for r, pw, nw in taste_rows(c):
+        if not r["emb"]:
+            continue
+        v = visual.from_blob(r["emb"])
+        pw_adj = pw * mults.get(r["sig"], (None, None, 1.0))[2]
+        if pw_adj > 0:
+            pos_rows.append(r)
+            pos_vecs.append(v)
+            pos_w.append(pw_adj)
+        elif nw < 0 and r["status"] == "disliked":
+            neg_vecs.append(v)
+            neg_w.append(abs(nw))
+    # Inclui marcações "É IA" (ai=1) como repulsão suave no espaço visual
+    for r in c.execute("SELECT emb FROM pins WHERE ai=1 AND length(emb)>0"):
+        neg_vecs.append(visual.from_blob(r["emb"]))
+        neg_w.append(1.5)
+
+    pos = np.stack(pos_vecs).astype(np.float32) if pos_vecs else np.empty((0, visual.DIM), np.float32)
+    pw_arr = np.array(pos_w, np.float32) if pos_w else np.empty((0,), np.float32)
+    neg = np.stack(neg_vecs).astype(np.float32) if neg_vecs else np.empty((0, visual.DIM), np.float32)
+    nw_arr = np.array(neg_w, np.float32) if neg_w else np.empty((0,), np.float32)
+
+    clusters = []
+    if len(pos) >= 2:
+        raw_clusters = visual.cluster_interests(pos, pw_arr, max_clusters=VIS_CLUSTERS)
+        sp, avoids, muted = support(c)["p"], avoid_list(c), muted_terms(c)
+        feats = [features(json.loads(r["data"]))[0] for r in pos_rows]
+        for cl in raw_clusters:
+            cnt = {}
+            for i in cl["indices"]:
+                for p in feats[i]:
+                    cnt[p] = cnt.get(p, 0) + 1
+            min_n = 2 if cl["size"] >= 4 else 1
+            ranked = sorted(((n * n / sp.get(p, n), p) for p, n in cnt.items()
+                             if n >= min_n and p not in muted and content_words(p)
+                             and not label_avoided(p, avoids)), reverse=True)
+            phrases = [p for _, p in ranked[:4]]
+            cl["phrases"] = phrases
+            cl["label"] = phrases[0] if phrases else f"estilo #{len(clusters) + 1}"
+            clusters.append(cl)
+    _vcache.update(key=key, t=time.time(), clusters=clusters, pos=pos, pos_w=pw_arr, neg=neg, neg_w=nw_arr)
+    return _vcache
 
 
 def visual_topics(c):
-    """[{phrases, weight, size}] dos grupos visuais, do mais forte pro mais fraco."""
-    if not visual.ENABLED:
-        return []
-    key = _taste_key(c)
-    if key == _vcache["key"]:
-        return _vcache["v"]
-    np = visual.np
-    rows = [(r, pos) for r, pos, _ in taste_rows(c) if pos > 0 and r["emb"]]
-    out = []
-    if len(rows) >= 2 * MIN_SUPPORT:
-        X = np.stack([visual.from_blob(r["emb"]) for r, _ in rows])
-        wts = np.array([pos for _, pos in rows], np.float32)
-        k = max(1, min(VIS_CLUSTERS, len(rows) // 15))
-        C = X[np.random.default_rng(0).choice(len(X), k, replace=False)].copy()
-        for _ in range(15):                       # k-means esférico (similaridade de cosseno)
-            lab = (X @ C.T).argmax(1)
-            for j in range(k):
-                m = lab == j
-                if m.any():
-                    v = X[m].mean(0)
-                    C[j] = v / (np.linalg.norm(v) or 1)
-        lab = (X @ C.T).argmax(1)
-        sp, avoids, muted = support(c)["p"], avoid_list(c), muted_terms(c)
-        feats = [features(json.loads(r["data"]))[0] for r, _ in rows]
-        for j in range(k):
-            idx = np.where(lab == j)[0]
-            if len(idx) < MIN_SUPPORT:
-                continue
-            cnt = {}
-            for i in idx:
-                for p in feats[i]:
-                    cnt[p] = cnt.get(p, 0) + 1
-            # tags comuns no grupo e típicas DELE (não as que aparecem em tudo que você salva)
-            ranked = sorted(((n * n / sp.get(p, n), p) for p, n in cnt.items()
-                             if n >= MIN_SUPPORT and p not in muted and content_words(p)
-                             and not label_avoided(p, avoids)), reverse=True)
-            if ranked:
-                out.append({"phrases": [p for _, p in ranked[:4]], "weight": float(wts[idx].sum()),
-                            "size": int(len(idx))})
-    out.sort(key=lambda t: -t["weight"])
-    _vcache.update(key=key, t=time.time(), v=out)
+    """[{phrases, weight, size, label}] dos grupos visuais (compatível com /api/profile)."""
+    vp = visual_profile(c)
+    return [{"phrases": cl["phrases"], "weight": cl["weight"], "size": cl["size"], "label": cl["label"]}
+            for cl in vp["clusters"] if cl["phrases"] and cl["size"] >= MIN_SUPPORT]
+
+
+IMPLICIT_DAYS = 14
+IMPLICIT_PRIOR = 12
+
+
+def implicit_rates(c):
+    """Fator de engajamento por busca ('query') com base no que foi visto (seen_at) vs interagido.
+    Buscas muito vistas e ignoradas caem suavemente (fadiga) pra dar vez a outras."""
+    rows = c.execute(f"SELECT query, COUNT(*) AS n, SUM(CASE WHEN {ENGAGED} THEN 1 ELSE 0 END) AS e "
+                     f"FROM pins p WHERE seen_at > ? AND query IS NOT NULL GROUP BY query",
+                     (time.time() - IMPLICIT_DAYS * 86400,)).fetchall()
+    tn, te = sum(r["n"] for r in rows), sum(r["e"] or 0 for r in rows)
+    if tn < 30:
+        return {}
+    g = (te + 1) / (tn + 2)
+    return {r["query"]: max(0.68, min(1.25, ((r["e"] or 0) + IMPLICIT_PRIOR * g) / (r["n"] + IMPLICIT_PRIOR) / g))
+            for r in rows}
+
+
+def board_queries(c, exhausted):
+    """Boards do Pinterest onde estavam pins que você curtiu/salvou recentemente (grafo Pin->Board->Pin)."""
+    out = {}
+    rows = c.execute(
+        "SELECT data, COALESCE(status_at, added) AS st, "
+        "(SELECT MAX(saved_at) FROM saves s WHERE s.sig=pins.sig) AS sv "
+        "FROM pins WHERE sig NOT LIKE 'rd!_%' ESCAPE '!' AND ai!=1 "
+        "AND (status='liked' OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)) "
+        "ORDER BY COALESCE(sv, st) DESC LIMIT 60").fetchall()
+    now = time.time()
+    for r in rows:
+        b = json.loads(r["data"]).get("board")
+        if not isinstance(b, dict) or not b.get("id") or not b.get("url"):
+            continue
+        bq = f"board:{b['id']}|{b['url']}"
+        if bq in exhausted:
+            continue
+        ts = r["sv"] or r["st"] or now
+        out[bq] = out.get(bq, 0.0) + decay(ts, now) * (1.5 if session_decay(ts, now) > 0 else 1.0)
     return out
 
 
@@ -483,23 +650,39 @@ REDDIT_COL_SHARE = 0.15  # peso extra, no sorteio das buscas, do nome das coleç
 REDDIT_SUB_SHARE = 0.25  # e dos subreddits de onde vieram os posts que você curtiu/salvou
 REDDIT_MAX_SHARE = 0.35  # no máx. isso de cada lote do feed vem do Reddit
 REDDIT_MAX_PER_SUB = 5   # e no máx. isso de um mesmo subreddit por lote
+BOARD_QUERY_SHARE = 0.22 # peso de buscas em boards curados ligados aos seus pins
 
 
 def pick_queries(c, k=2):
-    """Escolhe as próximas buscas, equilibrando os temas: tema forte busca mais, mas tema que já tem
-    muito candidato guardado espera a vez; sempre entra também uma busca de exploração de vez em quando."""
+    """Escolhe as próximas buscas equilibrando: todos os temas (déficit + tempo sem buscar + CTR),
+    grupos visuais, intenção da sessão atual, boards curados, guias de exploração e Reddit."""
     topics = taste_topics(c)
     exhausted = {r["query"] for r in c.execute("SELECT query FROM queries WHERE exhausted=1")}
+    last_used = {r["query"]: r["last_used"] or 0.0 for r in c.execute("SELECT query, last_used FROM queries")}
+    rates = implicit_rates(c)
+    now = time.time()
+
     pool = [0] * len(topics)
     for r in c.execute("SELECT query, COUNT(*) AS n FROM pins WHERE shown=0 AND status='' GROUP BY query"):
         i = match_topic(content_words(r["query"]), topics)
         if i is not None:
             pool[i] += r["n"]
+
+    _, _, sess_terms = session_profile(c)
     cands = {}
     for i, t in enumerate(topics):
         qs = [q for q in t["phrases"][:5] if q not in exhausted]
-        if qs:
-            cands[random.choice(qs)] = (t["weight"] ** SOFTEN) / (1 + pool[i] / 20)
+        if not qs:
+            continue
+        # Prefere variações menos usadas recentemente (rotação real entre frases e temas)
+        qs.sort(key=lambda q: last_used.get(q, 0.0))
+        q = random.choice(qs[:2])
+        age_h = max(0.0, (now - last_used.get(q, 0.0)) / 3600) if q in last_used else 48.0
+        stale = 1.0 + 0.35 * min(4.0, math.log1p(age_h))
+        sess_boost = 1.0 + min(1.5, sum(sess_terms.get("p:" + p, 0.0) for p in t["phrases"][:3]) * 0.4)
+        ctr = rates.get(q, 1.0)
+        cands[q] = ((t["weight"] ** SOFTEN) / (1 + pool[i] / 15)) * stale * sess_boost * ctr
+
     vt = visual_topics(c)
     if vt:
         total = sum(cands.values()) or 1.0
@@ -507,14 +690,26 @@ def pick_queries(c, k=2):
         for t in vt:
             qs = [q for q in t["phrases"] if q not in exhausted and q not in cands]
             if qs:
-                cands[random.choice(qs)] = total * VIS_QUERY_SHARE * t["weight"] / vw
+                qs.sort(key=lambda q: last_used.get(q, 0.0))
+                q = qs[0]
+                cands[q] = total * VIS_QUERY_SHARE * (t["weight"] / vw) * rates.get(q, 1.0)
+
+    bqs = board_queries(c, exhausted)
+    if bqs:
+        total = sum(cands.values()) or 1.0
+        bw = sum(bqs.values()) or 1.0
+        for bq, w in sorted(bqs.items(), key=lambda x: -x[1])[:8]:
+            if bq not in last_used or (now - last_used[bq]) > 1800:
+                cands[bq] = cands.get(bq, 0.0) + total * BOARD_QUERY_SHARE * (w / bw)
+
     explore = related_queries(c, topics, exhausted)
     if explore:
         total = sum(cands.values()) or 1.0
-        cands[random.choice(explore[:20])] = max(total * 0.3, 0.5)
+        eq = random.choice(explore[:20])
+        cands[eq] = cands.get(eq, 0.0) + max(total * 0.25, 0.5)
+
     reddit_on = reddit.connected()
     if reddit_on:
-        # Nome das suas coleções também vira busca no Reddit (quase sempre é o nome de alguém, que tem sub).
         cols = c.execute("SELECT c.name, COUNT(s.sig) AS n FROM collections c JOIN saves s "
                          "ON s.collection_id=c.id GROUP BY c.id").fetchall()
         tn = sum(r["n"] for r in cols) or 1
@@ -523,7 +718,6 @@ def pick_queries(c, k=2):
             rq = reddit.TAG_PREFIX + r["name"].strip().lower()
             if rq not in exhausted:
                 cands[rq] = cands.get(rq, 0) + total * REDDIT_COL_SHARE * r["n"] / tn
-        # Subreddits dos posts do Reddit que você curtiu/salvou: o sinal mais direto que existe.
         subs = {}
         for r in c.execute("SELECT data FROM pins WHERE sig LIKE 'rd!_%' ESCAPE '!' AND (status='liked' "
                            "OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig))"):
@@ -534,14 +728,15 @@ def pick_queries(c, k=2):
         for sub, n in subs.items():
             if sub not in exhausted:
                 cands[sub] = cands.get(sub, 0) + total * REDDIT_SUB_SHARE * n / sn
+
     chosen = []
     while cands and len(chosen) < k:
         qs, ws = zip(*cands.items())
         q = random.choices(qs, weights=[max(w, 0.05) for w in ws])[0]
         del cands[q]
-        # Parte das buscas pelas suas tags vai pro Reddit (subreddits dessa tag), no mesmo ranking.
         rq = reddit.TAG_PREFIX + q
-        if reddit_on and not reddit.is_query(q) and rq not in exhausted and random.random() < REDDIT_SHARE:
+        if (reddit_on and not reddit.is_query(q) and not q.startswith("board:")
+                and rq not in exhausted and random.random() < REDDIT_SHARE):
             q = rq
         chosen.append(q)
     return chosen
@@ -687,18 +882,25 @@ def ai_model(c):
 def ai_check(c, items):
     """items: [(pin, emb)] -> lista de motivo (None = ok, 'texto: ...' ou 'visual') e detalhes do visual."""
     m = ai_model(c)
-    out, info = [], []
-    for p, emb in items:
+    out, info = [None] * len(items), [None] * len(items)
+    if m["A"] is not None and visual.ENABLED:
+        idx = [i for i, (_, emb) in enumerate(items) if emb]
+        if idx:
+            V = visual.np.stack([visual.from_blob(items[i][1]) for i in idx])
+            amax = (V @ m["A"].T).max(axis=1)
+            if m["P"] is not None:
+                ps = V @ m["P"].T
+                k = min(3, ps.shape[1])
+                rmean = visual.np.sort(ps, axis=1)[:, -k:].mean(axis=1)
+            else:
+                rmean = visual.np.zeros(len(idx), visual.np.float32)
+            for j, i in enumerate(idx):
+                info[i] = {"ai_sim": round(float(amax[j]), 2), "real_sim": round(float(rmean[j]), 2)}
+    for i, (p, _) in enumerate(items):
         t = ai_text(p)
-        d = None
-        if m["A"] is not None and emb:
-            v = visual.from_blob(emb)
-            a = float((m["A"] @ v).max())
-            r = float(visual.np.sort(m["P"] @ v)[-3:].mean()) if m["P"] is not None else 0.0
-            d = {"ai_sim": round(a, 2), "real_sim": round(r, 2)}
-        out.append(f"texto: “{t}”" if t else "visual" if d and d["ai_sim"] >= AI_SIM and
-                   d["ai_sim"] - d["real_sim"] >= AI_MARGIN else None)
-        info.append(d)
+        d = info[i]
+        out[i] = f"texto: “{t}”" if t else "visual" if d and d["ai_sim"] >= AI_SIM and \
+            d["ai_sim"] - d["real_sim"] >= AI_MARGIN else None
     return out, info
 
 
@@ -727,6 +929,7 @@ class Dedup:
 
     def __init__(self, c=None):
         self.sigs, self.media, self.hashes, self.vecs = set(), set(), [], []
+        self._mat = None
         for r in [] if c is None else c.execute("SELECT sig, data, phash, emb FROM pins p WHERE EXISTS(SELECT 1 FROM saves s WHERE s.sig=p.sig)"):
             self.add(r["sig"], json.loads(r["data"]), r["phash"], r["emb"])
 
@@ -746,35 +949,44 @@ class Dedup:
         self.sigs.add(sig)
         self.media |= self._keys(pin)
         if phash:
-            self.hashes.append(phash)
+            self.hashes.append((int(phash, 16), phash))
         if emb and visual.ENABLED:
             self.vecs.append(visual.from_blob(emb))
+            self._mat = None
 
     def is_dup(self, sig, pin, phash, emb):
         if sig in self.sigs or (self._keys(pin) & self.media):
             return True
-        if phash and any(visual.hamming(phash, h) <= DUP_HAMMING for h in self.hashes):
-            return True
+        if phash and self.hashes:
+            hv = int(phash, 16)
+            if any((hv ^ h) == 0 or (hv ^ h).bit_count() <= DUP_HAMMING for h, _ in self.hashes):
+                return True
         if emb and self.vecs and visual.ENABLED:
-            if float((visual.np.stack(self.vecs) @ visual.from_blob(emb)).max()) >= DUP_COS:
+            if self._mat is None:
+                self._mat = visual.np.stack(self.vecs)
+            if float((self._mat @ visual.from_blob(emb)).max()) >= DUP_COS:
                 return True
         return False
 
 # ------------------------------------------------------------- ranking
 
 def fetch_query(query):
-    """Busca a próxima página de uma query e guarda os pins novos. Retorna os pins da página."""
+    """Busca a próxima página de uma query e guarda os pins novos + guias relacionados. Retorna os pins."""
     with db_lock, db() as c:
         row = c.execute("SELECT bookmark, exhausted FROM queries WHERE query=?", (query,)).fetchone()
     if row and row["exhausted"]:
         return []
     source = reddit if reddit.is_query(query) else pinterest    # "r/nome" busca no Reddit
     pins, nxt = source.search(query, row["bookmark"] if row else None)
+    guides = [] if (reddit.is_query(query) or query.startswith("board:")) else pinterest.last_guides(query)
     now = time.time()
     with db_lock, db() as c:
         c.execute("INSERT INTO queries(query,bookmark,exhausted,last_used) VALUES(?,?,?,?) "
                   "ON CONFLICT(query) DO UPDATE SET bookmark=excluded.bookmark, exhausted=excluded.exhausted, "
                   "last_used=excluded.last_used", (query, nxt, 0 if nxt else 1, now))
+        if guides:
+            c.executemany("INSERT OR REPLACE INTO guides(parent, guide, added) VALUES(?,?,?)",
+                          [(query, g, now) for g in guides[:8]])
         for p in pins:
             old = c.execute("SELECT data FROM pins WHERE sig=?", (p["sig"],)).fetchone()
             if old:
@@ -956,25 +1168,15 @@ def background_worker():
 
 
 def taste_vectors(c):
-    pos, pos_w, neg = [], [], []
-    mults = term_mults(c)
-    for r, pw, nw in taste_rows(c):
-        pw *= mults.get(r["sig"], (None, None, 1.0))[2]
-        if not r["emb"]:
-            continue
-        v = visual.from_blob(r["emb"])
-        if nw and not pw:
-            neg.append(v)
-        elif pw:
-            pos.append(v)
-            pos_w.append(pw)
-    np = visual.np
-    return (np.array(pos, np.float32).reshape(-1, visual.DIM), np.array(pos_w, np.float32),
-            np.array(neg, np.float32).reshape(-1, visual.DIM))
+    vp = visual_profile(c)
+    if vp["pos"] is None:
+        np = visual.np
+        return np.empty((0, visual.DIM), np.float32), np.empty((0,), np.float32), np.empty((0, visual.DIM), np.float32)
+    return vp["pos"], vp["pos_w"], vp["neg"]
 
 
-W_VISUAL = 0.8      # peso da imagem na nota (o resto é das tags)
-VIS_RESCUE = 0.75   # a partir desse rank visual, tags negativas não escondem o pin
+W_VISUAL = 0.78     # peso da imagem na nota (o resto é das tags + qualidade)
+VIS_RESCUE = 0.72   # a partir desse score visual, tags negativas não escondem o pin
 
 
 def rank01(values):
@@ -985,56 +1187,95 @@ def rank01(values):
     return r
 
 
-def taste_scores(c, cands, weights, jitter=0.2, ignore=frozenset()):
-    """cands: lista de (pin, emb). Nota de 'quanto combina com você' (tags + visual), já com um pouco de
-    aleatoriedade. Valores < -0.3 = parecido demais com algo que você rejeitou.
+def taste_scores(c, cands, weights, jitter=0.14, ignore=frozenset(), queries=None, return_info=False):
+    """cands: lista de (pin, emb). Nota calibrada (multi-interesse visual + sessão + tags IDF + qualidade).
+    Valores <= -0.3 = parecido demais com algo que você rejeitou.
     `ignore`: palavras buscadas, que não contam como tema indesejado."""
-    vis_rank = None
-    final = _taste_scores(c, cands, weights, jitter)
-    if isinstance(final, tuple):
-        final, vis_rank = final
+    final, vis_pos, info = _taste_scores(c, cands, weights, jitter, queries=queries)
     avoids = avoid_list(c, ignore)
-    if not avoids:
-        return final
-    topics = taste_topics(c, weights)
+    if avoids:
+        topics = taste_topics(c, weights)
+        for i, (p, _) in enumerate(cands):
+            if final[i] <= -1:
+                continue
+            phrases, words = features(p)
+            hit = hits_avoid(phrases, words, avoids)
+            if not hit:
+                continue
+            wanted = match_topic(words - hit, topics) is not None or (vis_pos is not None and vis_pos[i] >= AVOID_VISUAL)
+            if final[i] > 0:
+                final[i] *= AVOID_MIXED if wanted else AVOID_ALONE
+            else:
+                final[i] = max(final[i] - (0.05 if wanted else 0.2), min(final[i], -0.29))
+    return (final, info) if return_info else final
+
+
+def _taste_scores(c, cands, weights, jitter, queries=None):
+    idf = tag_idf(c)
+    _, _, sess_terms = session_profile(c)
+    rates = implicit_rates(c) if queries else {}
+    tag_raw = []
     for i, (p, _) in enumerate(cands):
-        if final[i] <= -1:
-            continue
-        phrases, words = features(p)
-        hit = hits_avoid(phrases, words, avoids)
-        if not hit:
-            continue
-        wanted = match_topic(words - hit, topics) is not None or (vis_rank and vis_rank[i] >= AVOID_VISUAL)
-        if final[i] > 0:
-            final[i] *= AVOID_MIXED if wanted else AVOID_ALONE
-        else:   # nota zero/negativa: desce um pouco, mas sem cair no corte de -0.3 (não some)
-            final[i] = max(final[i] - (0.05 if wanted else 0.2), min(final[i], -0.29))
-    return final
+        s = score(p, weights, idf)
+        if sess_terms:
+            phrases, words = features(p)
+            sb = sum(sess_terms.get("p:" + ph, 0.0) for ph in phrases)
+            sb += 0.35 * sum(sess_terms.get("w:" + w, 0.0) for w in words)
+            s += 0.35 * sb / math.sqrt(1 + len(phrases))
+        tag_raw.append(s)
 
-
-def _taste_scores(c, cands, weights, jitter):
-    tag_s = [score(p, weights) for p, _ in cands]
-    pos = neg = None
-    if visual.ENABLED and cands:
-        pos, pos_w, neg = taste_vectors(c)
+    vp = visual_profile(c) if (visual.ENABLED and cands) else None
+    pos = vp["pos"] if vp else None
     if pos is None or len(pos) < 2:
-        return [-1 if t < -1.0 else t + random.uniform(0, 0.6 * jitter / 0.12) for t in tag_s]
+        out = [-1.0 if t < -1.0 else 0.5 * (1.0 + math.tanh(t / 3.0)) + random.uniform(0, jitter) for t in tag_raw]
+        info = {"clusters": [], "best_cluster": [-1] * len(cands), "pos_score": [0.0] * len(cands),
+                "sess_score": [0.0] * len(cands)}
+        return out, None, info
+
+    sess_v, sess_w, _ = session_profile(c)
     idx = [i for i, (_, e) in enumerate(cands) if e]
-    vis_rank = [0.45] * len(cands)          # sem vetor ainda: fica no meio
+    vis_pos = [0.45] * len(cands)
+    vis_cal = [0.45] * len(cands)
+    best_cluster = [-1] * len(cands)
+    sess_scores = [0.0] * len(cands)
+
     if idx:
         mat = visual.np.stack([visual.from_blob(cands[i][1]) for i in idx])
-        vs, negmax = visual.visual_scores(mat, pos, pos_w, neg)
-        rr = rank01(list(vs))
+        ps, ss, neg_pen, neg_max, bc = visual.multi_visual_scores(
+            mat, vp["pos"], vp["pos_w"], vp["clusters"],
+            neg=vp["neg"], neg_w=vp["neg_w"], sess=sess_v, sess_w=sess_w)
+        has_sess = sess_v is not None and len(sess_v) > 0
         for j, i in enumerate(idx):
-            vis_rank[i] = rr[j]
-            if negmax[j] > 0.9:             # quase igual a algo que você rejeitou
-                vis_rank[i] = -1
-    tr = rank01(tag_s)
-    # O visual pesa bem mais que as tags (o Pinterest erra muita tag); um pouco de aleatoriedade pra variar.
-    # Tags muito negativas só cortam o pin se a imagem também não parecer com o que você curte.
-    return ([-1 if tag_s[i] < -1.0 and vis_rank[i] < VIS_RESCUE
-             else W_VISUAL * vis_rank[i] + (1 - W_VISUAL) * tr[i] + random.uniform(0, jitter)
-             for i in range(len(cands))], vis_rank)
+            p_sim = float(ps[j])
+            s_sim = float(ss[j])
+            vis_pos[i] = p_sim
+            sess_scores[i] = s_sim
+            best_cluster[i] = int(bc[j])
+            p_cal = max(0.0, min(1.15, (p_sim - 0.45) / 0.45))
+            if has_sess:
+                s_cal = max(0.0, min(1.0, (s_sim - 0.50) / 0.40))
+                v_tot = 0.84 * p_cal + 0.16 * s_cal - 1.15 * float(neg_pen[j])
+            else:
+                v_tot = p_cal - 1.15 * float(neg_pen[j])
+            if float(neg_max[j]) > 0.90 and (float(neg_max[j]) - p_sim) > 0.03:
+                v_tot = -1.0
+            vis_cal[i] = v_tot
+
+    out = []
+    for i, (p, _) in enumerate(cands):
+        if vis_cal[i] <= -0.99 or (tag_raw[i] < -1.5 and vis_pos[i] < VIS_RESCUE):
+            out.append(-1.0)
+            continue
+        t_cal = 0.5 * (1.0 + math.tanh(tag_raw[i] / 3.0))
+        q_bonus = 0.04 * min(1.0, math.log1p(max(0, p.get("reactions") or 0)) / 8.0)
+        sc = W_VISUAL * vis_cal[i] + 0.18 * t_cal + q_bonus
+        if queries and queries[i] in rates:
+            sc *= rates[queries[i]]
+        out.append(sc + random.uniform(0, jitter))
+
+    info = {"clusters": vp["clusters"], "best_cluster": best_cluster,
+            "pos_score": vis_pos, "sess_score": sess_scores}
+    return out, vis_pos, info
 
 
 def interleave(groups):
@@ -1047,6 +1288,143 @@ def interleave(groups):
     return [item for _, item in keyed]
 
 
+class _FeedPicker:
+    """Seleção com diversidade (MMR): evita blocos parecidos, limite por criador/board/subreddit/cluster."""
+
+    def __init__(self, cands, meta, final, best_cluster, dedup, rd_total, rd_sub, cap_n):
+        self.cands = cands
+        self.meta = meta
+        self.final = final
+        self.best_cluster = best_cluster
+        self.batch = dedup
+        self.rd_total = rd_total
+        self.rd_sub = rd_sub
+        self.cap_n = cap_n
+        self.used = set()
+        self.vecs = []
+        self.pinner_cnt = {}
+        self.board_cnt = {}
+        self.query_cnt = {}
+        self.cluster_cnt = {}
+
+    def _meta_keys(self, i):
+        p = self.cands[i][0]
+        r = self.meta[i]
+        pinner = p.get("pinner") or ""
+        b = p.get("board")
+        bid = b.get("id") if isinstance(b, dict) else ""
+        sub = r["sig"].startswith("rd_") and next(
+            (a for a in p.get("annotations") or [] if a.startswith("r/")), "r/?")
+        return pinner, bid, r["query"] or "", sub
+
+    def can_take(self, i, relax=False):
+        r = self.meta[i]
+        if i in self.used or self.batch.is_dup(r["sig"], self.cands[i][0], r["phash"], r["emb"]):
+            return False
+        pinner, bid, _, sub = self._meta_keys(i)
+        if sub and (self.rd_total[0] >= self.cap_n * REDDIT_MAX_SHARE or self.rd_sub.get(sub, 0) >= REDDIT_MAX_PER_SUB):
+            return False
+        if not relax:
+            if pinner and self.pinner_cnt.get(pinner, 0) >= 3:
+                return False
+            if bid and self.board_cnt.get(bid, 0) >= 3:
+                return False
+        return True
+
+    def take(self, i, relax=False):
+        if not self.can_take(i, relax=relax):
+            return False
+        r = self.meta[i]
+        pinner, bid, q, sub = self._meta_keys(i)
+        self.used.add(i)
+        self.batch.add(r["sig"], self.cands[i][0], r["phash"], r["emb"])
+        if r["emb"] and visual.ENABLED:
+            self.vecs.append(visual.from_blob(r["emb"]))
+        if sub:
+            self.rd_total[0] += 1
+            self.rd_sub[sub] = self.rd_sub.get(sub, 0) + 1
+        if pinner:
+            self.pinner_cnt[pinner] = self.pinner_cnt.get(pinner, 0) + 1
+        if bid:
+            self.board_cnt[bid] = self.board_cnt.get(bid, 0) + 1
+        if q:
+            self.query_cnt[q] = self.query_cnt.get(q, 0) + 1
+        cl = self.best_cluster[i]
+        if cl >= 0:
+            self.cluster_cnt[cl] = self.cluster_cnt.get(cl, 0) + 1
+        return True
+
+    def mmr_pick(self, cand_list, k, relax=False):
+        """Escolhe até k índices de cand_list balanceando nota com novidade visual e de origem."""
+        picked = []
+        while len(picked) < k:
+            avail = [i for i in cand_list if self.can_take(i, relax=relax)]
+            if not avail:
+                break
+            window = avail[:40]
+            bmat = visual.np.stack(self.vecs) if (self.vecs and visual.ENABLED) else None
+            rmat = visual.np.stack(self.vecs[-6:]) if (self.vecs and visual.ENABLED) else None
+            best_i, best_sc = None, -1e9
+            for i in window:
+                sc = self.final[i]
+                pinner, bid, q, _ = self._meta_keys(i)
+                if bmat is not None and self.cands[i][1]:
+                    v = visual.from_blob(self.cands[i][1])
+                    sc -= 0.38 * max(0.0, float((bmat @ v).max()) - 0.78)
+                    sc -= 0.48 * max(0.0, float((rmat @ v).max()) - 0.72)
+                if pinner:
+                    sc -= 0.12 * self.pinner_cnt.get(pinner, 0)
+                if bid:
+                    sc -= 0.12 * self.board_cnt.get(bid, 0)
+                if q:
+                    sc -= 0.05 * max(0, self.query_cnt.get(q, 0) - 1)
+                cl = self.best_cluster[i]
+                if cl >= 0:
+                    sc -= 0.04 * max(0, self.cluster_cnt.get(cl, 0) - 2)
+                if sc > best_sc:
+                    best_sc, best_i = sc, i
+            if best_i is None or not self.take(best_i, relax=relax):
+                break
+            picked.append(best_i)
+        return picked
+
+
+def _spread_visual(picked, cands, min_gap=3):
+    """Pequena passagem final: se dois pins vizinhos forem muito parecidos (>0.81) ou do mesmo
+    pinner/board, empurra o segundo alguns slots pra frente pra grade ficar visualmente variada."""
+    if len(picked) < 4:
+        return picked
+    res = list(picked)
+    vecs = {i: visual.from_blob(cands[i][1]) for i in res if cands[i][1]} if visual.ENABLED else {}
+    for pos in range(1, len(res) - 1):
+        cur = res[pos]
+        prev_window = res[max(0, pos - min_gap):pos]
+        clashes = False
+        cp = cands[cur][0]
+        for prev in prev_window:
+            pp = cands[prev][0]
+            if (cp.get("pinner") and cp.get("pinner") == pp.get("pinner")) or (
+                    isinstance(cp.get("board"), dict) and isinstance(pp.get("board"), dict)
+                    and cp["board"].get("id") == pp["board"].get("id")):
+                clashes = True
+                break
+            if cur in vecs and prev in vecs and float(vecs[cur] @ vecs[prev]) > 0.81:
+                clashes = True
+                break
+        if clashes:
+            for swap in range(pos + 2, min(len(res), pos + 8)):
+                cand = res[swap]
+                cand_ok = True
+                for prev in prev_window:
+                    if cand in vecs and prev in vecs and float(vecs[cand] @ vecs[prev]) > 0.81:
+                        cand_ok = False
+                        break
+                if cand_ok:
+                    res[pos], res[swap] = res[swap], res[pos]
+                    break
+    return res
+
+
 def build_feed(n, retry=True, rd_used=None):
     """rd_used: [total, {sub: n}] já usados no lote (a 2ª tentativa herda os tetos da 1ª)."""
     fill_pool(n * 2)                     # normalmente o trabalhador já deixou isso pronto
@@ -1055,8 +1433,14 @@ def build_feed(n, retry=True, rd_used=None):
         weights = load_weights(c)
         topics = taste_topics(c, weights)
         dedup = Dedup(c)
-        rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' AND ai=0 "
-                         "ORDER BY added DESC LIMIT 600").fetchall()
+        # Pega tanto os mais recentes quanto uma amostra dos antigos não vistos (nenhum tema fica esquecido)
+        recent_rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' AND ai=0 "
+                                "ORDER BY added DESC LIMIT 900").fetchall()
+        seen_sigs = {r["sig"] for r in recent_rows}
+        older_rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' AND ai=0 "
+                               "ORDER BY added ASC LIMIT 450").fetchall()
+        rows = list(recent_rows) + [r for r in older_rows if r["sig"] not in seen_sigs]
+
         cands, meta = [], []
         for r in rows:
             p = json.loads(r["data"])
@@ -1072,38 +1456,19 @@ def build_feed(n, retry=True, rd_used=None):
                     c.execute("UPDATE pins SET ai=2, shown=1 WHERE sig=?", (p["sig"],))
             cands = [x for f, x in zip(flags, cands) if not f]
             meta = [x for f, x in zip(flags, meta) if not f]
-        final = taste_scores(c, cands, weights)
+        final, score_info = taste_scores(c, cands, weights, jitter=0.14,
+                                         queries=[r["query"] for r in meta], return_info=True)
         for i, f in enumerate(final):
-            # Parecido demais com algo que você rejeitou: sai da fila. Se ficasse, contaria como "não visto"
-            # e o fill_pool acharia que tem candidatos de sobra, até a fila ser só disso e o feed vir vazio.
             if f <= -0.3:
                 c.execute("UPDATE pins SET shown=1 WHERE sig=?", (cands[i][0]["sig"],))
         order = [i for i in sorted(range(len(cands)), key=lambda i: -final[i]) if final[i] > -0.3]
 
-        # Reparte as vagas: testes + temas (proporcional ao gosto e ao quanto você interage, com teto) + exploração.
-        picked, used, slots = [], set(), {}
-        batch = Dedup()                    # sem repetição dentro do mesmo lote
-
+        slots = {}
         rd_total, rd_sub = (rd_used[0], rd_used[1]) if rd_used else ([0], {})
-        cap_n = n + (rd_used[2] if rd_used else 0)       # teto sobre o tamanho do lote inteiro
+        cap_n = n + (rd_used[2] if rd_used else 0)
+        picker = _FeedPicker(cands, meta, final, score_info["best_cluster"], Dedup(), rd_total, rd_sub, cap_n)
 
-        def take(i):
-            r = meta[i]
-            if i in used or batch.is_dup(r["sig"], cands[i][0], r["phash"], r["emb"]):
-                return False
-            sub = r["sig"].startswith("rd_") and next(
-                (a for a in cands[i][0].get("annotations") or [] if a.startswith("r/")), "r/?")
-            # Reddit com teto por lote: não vira um feed de um subreddit só.
-            if sub and (rd_total[0] >= cap_n * REDDIT_MAX_SHARE or rd_sub.get(sub, 0) >= REDDIT_MAX_PER_SUB):
-                return False
-            used.add(i)
-            batch.add(r["sig"], cands[i][0], r["phash"], r["emb"])
-            if sub:
-                rd_total[0] += 1
-                rd_sub[sub] = rd_sub.get(sub, 0) + 1
-            return True
-
-        # Testes: um pin por tag em teste (o melhor que veio da busca dela).
+        # 1) Testes: um pin por tag em teste
         probes = active_probes(c)
         random.shuffle(probes)
         probe_n = min(len(probes), max(1, round(n * PROBE_SHARE))) if probes else 0
@@ -1114,49 +1479,56 @@ def build_feed(n, retry=True, rd_used=None):
             if len(probe_pick) >= probe_n:
                 break
             for i in by_query.get(term, []):
-                if cands[i][0]["sig"] != sig and take(i):
+                if cands[i][0]["sig"] != sig and picker.take(i):
                     probe_pick.append(i)
                     slots[i] = f"p:{sig}|{term}"
                     break
         rest = n - len(probe_pick)
+        groups = [probe_pick] if probe_pick else []
 
-        if topics:
+        # 2) Intenção da sessão atual (se você interagiu recentemente com algo, o feed responde na hora)
+        sess_cands = [i for i in order if score_info["sess_score"][i] >= 0.64]
+        sess_n = min(len(sess_cands), max(1, round(rest * 0.18))) if len(sess_cands) >= 2 else 0
+        if sess_n:
+            sg = picker.mmr_pick(sess_cands, sess_n)
+            for i in sg:
+                slots[i] = "s:session"
+            if sg:
+                groups.append(sg)
+            rest -= len(sg)
+
+        # 3) Temas + clusters visuais + exploração (com diversidade MMR dentro de cada grupo)
+        if topics and rest > 0:
             rates = slot_rates(c)
             groups_idx = {}
             for i in order:
                 groups_idx.setdefault(pin_topic(cands[i][0], topics, meta[i]["query"]), []).append(i)
-            explore_n = max(1, round(rest * max(0.15, min(0.4, EXPLORE_SHARE * rates.get("x", 1.0)))))
+            explore_n = max(1, round(rest * max(0.15, min(0.35, EXPLORE_SHARE * rates.get("x", 1.0)))))
             quota = allot([dict(t, weight=t["weight"] * rates.get("t:" + t["label"], 1.0)) for t in topics],
-                          rest - explore_n)
-            groups = [probe_pick] if probe_pick else []
+                          max(0, rest - explore_n))
             for key, q in list(enumerate(quota)) + [(None, explore_n)]:
-                g = []
-                for i in groups_idx.get(key, []):
-                    if len(g) >= q:
-                        break
-                    if take(i):
-                        g.append(i)
-                        slots[i] = "x" if key is None else "t:" + topics[key]["label"]
+                if q <= 0:
+                    continue
+                g = picker.mmr_pick(groups_idx.get(key, []), q)
+                for i in g:
+                    slots[i] = "x" if key is None else "t:" + topics[key]["label"]
                 if g:
                     groups.append(g)
-            # Faltou candidato em algum tema: completa com os melhores que sobraram.
-            extra = []
-            for i in order:
-                if sum(map(len, groups)) + len(extra) >= n:
-                    break
-                if take(i):
-                    extra.append(i)
+
+        # Completa se algum tema não tinha candidatos suficientes (e relaxa teto de pinner/board só se precisar)
+        need = n - sum(len(g) for g in groups)
+        if need > 0:
+            extra = picker.mmr_pick(order, need, relax=False)
+            if len(extra) < need:
+                extra += picker.mmr_pick(order, need - len(extra), relax=True)
+            for i in extra:
+                cl = score_info["best_cluster"][i]
+                if 0 <= cl < len(score_info["clusters"]):
+                    slots[i] = "v:" + score_info["clusters"][cl]["label"]
             if extra:
                 groups.append(extra)
-            picked = interleave(groups)
-        else:
-            picked = list(probe_pick)
-            for i in order:
-                if len(picked) >= n:
-                    break
-                if take(i):
-                    picked.append(i)
-            picked = interleave([picked[:len(probe_pick)], picked[len(probe_pick):]]) if probe_pick else picked
+
+        picked = _spread_visual(interleave(groups), cands)
         out = [cands[i][0] for i in picked]
         for i in picked:
             c.execute("UPDATE pins SET shown=1, slot=? WHERE sig=?", (slots.get(i, "e"), cands[i][0]["sig"]))
@@ -1217,19 +1589,62 @@ def explain(sig):
             probe = {"term": term, "title": src.get("title") or src.get("alt") or "",
                      "src": f"/img/{psig}" if saved else src.get("thumb"), "saved": bool(saved)}
         rate = slot_rates(c).get(slot)
+        sess_v, _, _ = session_profile(c)
+        sess_sim = None
+        if visual.ENABLED and row["emb"] and sess_v is not None and len(sess_v):
+            sess_sim = round(float((sess_v @ visual.from_blob(row["emb"])).max()), 2)
+        cluster_label = None
+        if slot.startswith("v:"):
+            cluster_label = slot[2:]
+        elif visual.ENABLED and row["emb"]:
+            vp = visual_profile(c)
+            if vp["clusters"]:
+                v = visual.from_blob(row["emb"])
+                cs = [float(cl["centroid"] @ v) for cl in vp["clusters"]]
+                best_j = max(range(len(cs)), key=lambda j: cs[j])
+                if cs[best_j] >= 0.58:
+                    cluster_label = vp["clusters"][best_j]["label"]
         return {"query": row["query"], "topic": topics[ti]["label"] if ti is not None else None,
+                "slot": slot, "cluster": cluster_label, "session_sim": sess_sim,
+                "board": (pin.get("board") or {}).get("name"), "reactions": pin.get("reactions") or 0,
                 "similar": similar, "avoided": avoided, "ai": ai, "probe": probe,
                 "rate": round(rate, 2) if rate else None,
                 "up": [{"term": t, "w": round(w, 2)} for t, w in up],
                 "down": [{"term": t, "w": round(w, 2)} for t, w in down]}
 
 
+def _mmr_reorder_pins(pins, scores, info, penalty=0.35, thresh=0.80):
+    """Reordena uma lista de pins preservando relevância mas evitando sequência de fotos quase iguais."""
+    if len(pins) <= 2 or not visual.ENABLED:
+        return [pins[i] for i in sorted(range(len(pins)), key=lambda i: -scores[i])]
+    avail = sorted(range(len(pins)), key=lambda i: -scores[i])
+    picked, picked_vecs = [], []
+    while avail:
+        window = avail[:25]
+        bmat = visual.np.stack(picked_vecs[-10:]) if picked_vecs else None
+        best_i, best_sc = window[0], -1e9
+        for i in window:
+            sc = scores[i]
+            e = (info.get(pins[i]["sig"]) or {}).get("emb")
+            if bmat is not None and e:
+                sim = float((bmat @ visual.from_blob(e)).max())
+                sc -= penalty * max(0.0, sim - thresh)
+            if sc > best_sc:
+                best_sc, best_i = sc, i
+        picked.append(best_i)
+        avail.remove(best_i)
+        e = (info.get(pins[best_i]["sig"]) or {}).get("emb")
+        if e:
+            picked_vecs.append(visual.from_blob(e))
+    return [pins[i] for i in picked]
+
+
 COL_QUERIES = 2   # buscas por página no feed "mais disso" de uma coleção
 
 
 def collection_feed(cid, page=0):
-    """Feed 'mais disso': busca pelas tags que as fotos da coleção têm em comum e ordena pela
-    semelhança visual com elas (80%) e pelas tags (20%)."""
+    """Feed 'mais disso': busca pelas tags da coleção + board ligado a ela, e ordena por
+    sub-clusters visuais (PinnerSage) + tags + diversidade MMR."""
     with db_lock, db() as c:
         name = coll_name(c, cid)
         rows = c.execute("SELECT p.data, p.emb FROM saves s JOIN pins p ON p.sig=s.sig "
@@ -1237,17 +1652,24 @@ def collection_feed(cid, page=0):
         muted, avoids = muted_terms(c), avoid_list(c)
     if not rows:
         return []
-    cnt = {}
+    cnt, boards = {}, []
     for r in rows:
-        for p in features(json.loads(r["data"]))[0]:
+        d = json.loads(r["data"])
+        for p in features(d)[0]:
             cnt[p] = cnt.get(p, 0) + 1
+        b = d.get("board")
+        if isinstance(b, dict) and b.get("id") and b.get("url"):
+            bq = f"board:{b['id']}|{b['url']}"
+            if bq not in boards:
+                boards.append(bq)
     need = 2 if len(rows) >= 4 else 1
     qs = [p for p, n in sorted(cnt.items(), key=lambda x: -x[1])
           if n >= need and p not in muted and content_words(p) and not label_avoided(p, avoids)][:12] or [name]
     rq = reddit.TAG_PREFIX + name.strip().lower() if name and reddit.connected() else None
     if page == 0:
         with db_lock, db() as c:
-            c.executemany("DELETE FROM queries WHERE query=? AND exhausted=1", [(q,) for q in qs + ([rq] if rq else [])])
+            c.executemany("DELETE FROM queries WHERE query=? AND exhausted=1",
+                          [(q,) for q in qs + boards[:2] + ([rq] if rq else [])])
     got, tried = [], 0
     with fetch_lock:
         for k in range(len(qs)):
@@ -1264,6 +1686,11 @@ def collection_feed(cid, page=0):
             if res:
                 tried += 1
                 got += res
+        if boards and page < len(boards):
+            try:
+                got += fetch_query(boards[page])[:15]
+            except Exception:
+                pass
         if rq:      # + posts dos subreddits com o nome da coleção (no máx. o tanto que veio do Pinterest)
             try:
                 got += fetch_query(rq)[:max(20, len(got))]
@@ -1288,18 +1715,26 @@ def collection_feed(cid, page=0):
         cvecs = [visual.from_blob(r["emb"]) for r in rows if r["emb"]]
         if visual.ENABLED and cvecs:
             M = visual.np.stack(cvecs)
+            cw = visual.np.ones(len(M), visual.np.float32)
+            cclusters = visual.cluster_interests(M, cw, max_clusters=4) if len(M) >= 6 else None
             for i, p in enumerate(out):
                 e = info[p["sig"]]["emb"]
                 if e:
-                    s = M @ visual.from_blob(e)
-                    vis[i] = float(visual.np.sort(s)[-min(3, len(s)):].mean())
+                    v = visual.from_blob(e)
+                    if cclusters:
+                        vis[i] = max(0.5 * float(cl["centroid"] @ v) +
+                                     0.5 * float(visual.np.sort(M[cl["indices"]] @ v)[-min(3, cl["size"]):].mean())
+                                     for cl in cclusters)
+                    else:
+                        s = M @ v
+                        vis[i] = float(visual.np.sort(s)[-min(3, len(s)):].mean())
                 else:
                     vis[i] = None
         known = [v for v in vis if v is not None]
         mid = sorted(known)[len(known) // 2] if known else 0.0
         vr, tr = rank01([mid if v is None else v for v in vis]), rank01(tag_s)
         key = [W_VISUAL * vr[i] + (1 - W_VISUAL) * tr[i] + random.uniform(0, 0.05) for i in range(len(out))]
-        out = [out[i] for i in sorted(range(len(out)), key=lambda i: -key[i])]
+        out = _mmr_reorder_pins(out, key, info, penalty=0.32, thresh=0.80)
         return decorate(c, out)
 
 
@@ -1376,11 +1811,12 @@ def search_feed(query, page=0):
                      for (_, w), g in groups.items() for k, p in enumerate(g)]
             personal = [p for _, p in sorted(keyed, key=lambda x: x[0])]
         if base:
-            # Mantém a relevância da busca (posição original) e usa o gosto como desempate.
+            # Mantém a relevância da busca (posição original) e usa o gosto + qualidade como desempate com diversidade MMR.
             sc = taste_scores(c, [(p, info[p["sig"]]["emb"]) for p in base], weights, jitter=0.05, ignore=qwords)
             pr = [1 - i / max(1, len(base) - 1) for i in range(len(base))]
-            key = [0.6 * pr[i] + 0.4 * max(sc[i], 0) if sc[i] > -0.3 else -9 for i in range(len(base))]
-            base = [base[i] for i in sorted(range(len(base)), key=lambda i: -key[i]) if key[i] > -9]
+            kept = [base[i] for i in range(len(base)) if sc[i] > -0.3]
+            kept_key = [0.6 * pr[i] + 0.4 * max(sc[i], 0) for i in range(len(base)) if sc[i] > -0.3]
+            base = _mmr_reorder_pins(kept, kept_key, info, penalty=0.25, thresh=0.83)
         pins = personal + base
         for p in pins:
             c.execute("UPDATE pins SET shown=1 WHERE sig=?", (p["sig"],))
@@ -1842,10 +2278,12 @@ class Handler(BaseHTTPRequestHandler):
                     if t:
                         with db_lock, db() as c:
                             c.execute("INSERT OR IGNORE INTO interests VALUES(?,?)", (t, time.time()))
+                        taste_changed()
                     return self.send(200, {"ok": True})
                 if path == "/api/interests/remove":
                     with db_lock, db() as c:
                         c.execute("DELETE FROM interests WHERE topic=?", (b["topic"],))
+                    taste_changed()
                     return self.send(200, {"ok": True})
                 if path == "/api/ai":
                     with db_lock, db() as c:
@@ -1871,10 +2309,12 @@ class Handler(BaseHTTPRequestHandler):
                     if t:
                         with db_lock, db() as c:
                             c.execute("INSERT OR IGNORE INTO avoid VALUES(?,?)", (t, time.time()))
+                        taste_changed()
                     return self.send(200, {"ok": True})
                 if path == "/api/avoid/remove":
                     with db_lock, db() as c:
                         c.execute("DELETE FROM avoid WHERE topic=?", (b["topic"],))
+                    taste_changed()
                     return self.send(200, {"ok": True})
             self.send(404, {"error": "rota desconhecida"})
         except net.Blocked as e:

@@ -420,8 +420,13 @@ async function showWhy(box, p) {
     ${w.probe ? `<div class="wsim">${w.probe.src ? `<img referrerpolicy="no-referrer" src="${esc(w.probe.src)}" alt="">` : ""}
       <div><b>Teste:</b> você ${w.probe.saved ? "salvou" : "curtiu"} essa imagem${w.probe.title ? ` (“${esc(w.probe.title)}”)` : ""}.
       Esse pin veio da tag <b>${esc(w.probe.term)}</b> sozinha, pra ver se era isso que te interessou.</div></div>`
-      : w.topic ? `<div>Tema do seu feed: <b>${esc(w.topic)}</b></div>` : `<div>Fora dos seus temas (exploração)</div>`}
+      : (w.slot || "").startsWith("s:") ? `<div>Baseado no que você curtiu/abriu agora há pouco${w.cluster ? ` · estilo <b>${esc(w.cluster)}</b>` : ""}</div>`
+      : w.topic ? `<div>Tema do seu feed: <b>${esc(w.topic)}</b>${w.cluster ? ` · estilo <b>${esc(w.cluster)}</b>` : ""}</div>`
+      : w.cluster ? `<div>Estilo visual: <b>${esc(w.cluster)}</b></div>`
+      : `<div>Fora dos seus temas (exploração)</div>`}
+    ${w.session_sim >= 0.65 ? `<div class="muted">Combina com o que você está vendo agora (${Math.round(w.session_sim * 100)}%)</div>` : ""}
     ${w.rate ? `<div class="muted">Você interage com esse tipo de vaga ${w.rate >= 1.1 ? "mais" : w.rate <= 0.9 ? "menos" : "mais ou menos"} que a média (×${w.rate})</div>` : ""}
+    ${w.board ? `<div class="muted">Board original: “${esc(w.board)}”</div>` : ""}
     ${w.query ? `<div class="muted">Veio da busca “${esc(w.query)}”</div>` : ""}
     ${aiLine(w.ai)}
     ${w.avoided.length ? `<div class="neg-note">Tem tema que você marcou pra mostrar menos: <b>${w.avoided.map(esc).join(", ")}</b></div>` : ""}
