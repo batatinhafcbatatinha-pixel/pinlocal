@@ -193,7 +193,8 @@ def taste_rows(c):
                        (OPEN_MIN,)):
         scnt = r["scnt"] or 0
         save_mult = 1.0 + 0.2 * min(3, max(0, scnt - 1))
-        pos = 0.0 if r["ai"] == 1 else (W_LIKE * decay(r["st"], now) if r["status"] == "liked" else 0.0) \
+        # Rejeição explícita prevalece sobre salvamentos e tempo de visualização.
+        pos = 0.0 if r["ai"] == 1 or r["status"] == "disliked" else (W_LIKE * decay(r["st"], now) if r["status"] == "liked" else 0.0) \
             + (W_SAVE * save_mult * decay(r["sv"], now) if r["sv"] else 0.0)
         if not pos and r["status"] == "" and r["ai"] != 1:
             dw = r["dwell"] or 0.0
@@ -216,7 +217,7 @@ def session_profile(c):
     rows = c.execute(
         "SELECT sig, data, emb, status, ai, dwell, opened_at, COALESCE(status_at, added) AS st, "
         "(SELECT MAX(saved_at) FROM saves s WHERE s.sig=pins.sig) AS sv "
-        "FROM pins WHERE ai!=1 AND ("
+        "FROM pins WHERE ai!=1 AND status!='disliked' AND ("
         "  (status='liked' AND COALESCE(status_at, added) >= ?) "
         "  OR EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig AND s.saved_at >= ?) "
         "  OR (dwell >= ? AND opened_at >= ?)"
@@ -1180,10 +1181,18 @@ VIS_RESCUE = 0.72   # a partir desse score visual, tags negativas não escondem 
 
 
 def rank01(values):
+    """Percentis com posição média nos empates; ausência de contraste é neutra."""
     order = sorted(range(len(values)), key=lambda i: values[i])
-    r = [0.0] * len(values)
-    for k, i in enumerate(order):
-        r[i] = k / max(1, len(values) - 1)
+    r = [0.5] * len(values)
+    start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and values[order[end]] == values[order[start]]:
+            end += 1
+        rank = (start + end - 1) / (2 * (len(values) - 1)) if len(values) > 1 else 0.5
+        for k in range(start, end):
+            r[order[k]] = rank
+        start = end
     return r
 
 

@@ -26,6 +26,9 @@ Qualquer aparelho no seu Wi-Fi consegue abrir o site, o que é ok numa rede de c
 "vetor de estilo" (cor, composição, assunto, técnica). O feed prioriza imagens que se parecem com
 *algumas* das suas favoritas. Ele não compara com a média delas, então você pode gostar de estilos bem diferentes
 ao mesmo tempo. Imagens quase iguais a algo que você rejeitou somem. Começa a valer depois de 2 curtidas ou salvamentos.
+Mesmo com apenas 2–3 imagens, estilos diferentes podem formar grupos separados.
+"Mostrar menos" prevalece sobre um salvamento ou uma abertura anterior: o pin deixa de reforçar
+seu gosto, inclusive na sessão atual. Desfazer a rejeição permite que o salvamento volte a contar.
 
 **Pelas tags (apoio):** o Pinterest marca cada imagem com tags (ex.: "minimal editorial typography").
 Curtir soma +1, salvar +1,4, abrir o pin e ficar olhando (3 s ou mais) +0,3 a +0,5, e "mostrar menos" −1,5

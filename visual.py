@@ -118,8 +118,10 @@ def cluster_interests(X, weights, max_clusters=24, sim_merge=0.89, iters=15):
     n = len(X)
     if n == 0:
         return []
-    k = min(max_clusters, max(1, round(n ** 0.52)))
-    if n <= 3 or k == 1:
+    # Com pouco histórico, não mistura interesses distintos num único centroide.
+    # O seeding e a fusão abaixo continuam juntando imagens realmente parecidas.
+    k = min(max_clusters, n if n <= 3 else max(1, round(n ** 0.52)))
+    if k == 1:
         v = (X * weights[:, None]).sum(0)
         norm = float(np.linalg.norm(v)) or 1.0
         return [{"centroid": (v / norm).astype(np.float32), "indices": np.arange(n),
