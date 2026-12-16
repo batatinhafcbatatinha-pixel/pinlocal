@@ -4,6 +4,7 @@ Cada imagem vira um vetor de 512 números que representa o visual dela (estilo, 
 composição, assunto). Imagens parecidas ficam com vetores parecidos.
 Se as dependências ou o modelo não estiverem instalados, o app funciona só com as tags.
 """
+import importlib.util
 import io
 import os
 import threading
@@ -20,10 +21,13 @@ try:
 except Exception as e:  # noqa: BLE001
     HAVE_PIL, _pil_err = False, e
 
+# onnxruntime is only located here, not imported: importing it costs ~0.2-2 s and ~18 MB at
+# startup, and it is only needed when a new image has to be embedded (see _session).
 try:
     if not HAVE_PIL:
         raise _pil_err
-    import onnxruntime as ort
+    if importlib.util.find_spec("onnxruntime") is None:
+        raise ModuleNotFoundError("No module named 'onnxruntime'")
     ENABLED = os.path.exists(MODEL)
     ERROR = None if ENABLED else "modelo não encontrado (rode setup.py)"
 except Exception as e:  # noqa: BLE001
@@ -31,16 +35,35 @@ except Exception as e:  # noqa: BLE001
 
 _sess = None
 _sess_lock = threading.Lock()
+_idle_timer = None
+IDLE_RELEASE = 600   # seconds without embedding before the model (~100 MB of RAM) is released
 DIM = 512
 
 
-def _session():
+def _release_session():
     global _sess
     with _sess_lock:
+        _sess = None   # a run() still in progress keeps its own reference
+
+
+def _session():
+    global _sess, _idle_timer, ENABLED, ERROR
+    with _sess_lock:
         if _sess is None:
+            try:
+                import onnxruntime as ort
+            except Exception as e:  # noqa: BLE001
+                # Same outcome as a failed import at startup: tag-only mode from now on.
+                ENABLED, ERROR = False, f"{type(e).__name__}: {e}"
+                raise
             so = ort.SessionOptions()
             so.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)  # deixa um núcleo livre pro resto
             _sess = ort.InferenceSession(MODEL, so, providers=["CPUExecutionProvider"])
+        if _idle_timer is not None:
+            _idle_timer.cancel()
+        _idle_timer = threading.Timer(IDLE_RELEASE, _release_session)
+        _idle_timer.daemon = True
+        _idle_timer.start()
         return _sess
 
 

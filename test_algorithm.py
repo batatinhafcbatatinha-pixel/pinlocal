@@ -45,6 +45,22 @@ class RankingTests(unittest.TestCase):
         self.assertEqual(len(visual.cluster_interests(x, np.ones(3), max_clusters=1)), 1)
 
 
+class VisualRuntimeTests(unittest.TestCase):
+    def test_model_runtime_is_not_imported_at_startup(self):
+        import sys
+        self.assertNotIn("onnxruntime", sys.modules)
+
+    def test_failed_runtime_import_falls_back_to_tags(self):
+        import sys
+        with patch.dict(sys.modules, {"onnxruntime": None}), \
+                patch.object(visual, "ENABLED", True), patch.object(visual, "ERROR", None), \
+                patch.object(visual, "_sess", None):
+            with self.assertRaises(ImportError):
+                visual._session()
+            self.assertFalse(visual.ENABLED)
+            self.assertIn("onnxruntime", visual.ERROR)
+
+
 class FeedbackTests(unittest.TestCase):
     def setUp(self):
         self.c = server.db()
