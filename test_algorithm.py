@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-_data = tempfile.TemporaryDirectory(prefix="pinlocal-tests-")
+_data = tempfile.TemporaryDirectory(prefix="pinlocal-tests-", ignore_cleanup_errors=True)
 with patch.dict(os.environ, {"PINLOCAL_DATA": _data.name}):
     import server
 import visual
@@ -104,6 +104,113 @@ class FeedbackTests(unittest.TestCase):
         self.assertGreater(positive, 0)
         self.assertEqual(negative, 0)
         self.assertGreater(server.session_profile(self.c)[2]["p:beach"], 0)
+
+
+class GostoTests(unittest.TestCase):
+    def setUp(self):
+        r = np.random.default_rng(0)
+        # tema em comum (dimensão 0); o que muda entre curtida e rejeição é só a dimensão 1
+        def grupo(n, lado):
+            x = 0.05 * r.normal(size=(n, visual.DIM)).astype(np.float32)
+            x[:, 0] += 3
+            x[:, 1] += lado
+            return x / np.linalg.norm(x, axis=1, keepdims=True)
+        self.grupo = grupo
+
+    def test_aprende_o_que_separa_curtida_de_rejeicao_no_mesmo_tema(self):
+        m = visual.treinar_gosto(self.grupo(10, 1), np.ones(10), self.grupo(10, -1), np.ones(10))
+        self.assertGreater(visual.nota_gosto(m, self.grupo(20, 1)).min(), 0)
+        self.assertLess(visual.nota_gosto(m, self.grupo(20, -1)).max(), 0)
+
+    def test_com_poucos_exemplos_nao_treina(self):
+        n = visual.GOSTO_MIN - 1
+        self.assertIsNone(visual.treinar_gosto(self.grupo(50, 1), np.ones(50), self.grupo(n, -1), np.ones(n)))
+
+    def test_ajuste_so_reordena_nunca_esconde(self):
+        p = visual.perfil_gosto(self.grupo(10, 1), np.ones(10), self.grupo(10, -1), np.ones(10))
+        self.assertIsNotNone(p, "clip-media.npy faltando")
+        ruim = self.grupo(5, -1)
+        self.assertTrue((visual.ajustar_gosto(p, ruim, np.zeros(5, np.float32)) >= visual.GOSTO_PISO - 1e-6).all())
+        ja_escondido = np.full(5, -1.0, np.float32)
+        self.assertTrue((visual.ajustar_gosto(p, ruim, ja_escondido) <= -0.3).all())
+
+    def test_muitas_curtidas_treinam_rapido(self):
+        t = time.perf_counter()
+        visual.treinar_gosto(self.grupo(3000, 1), np.ones(3000), self.grupo(3000, -1), np.ones(3000))
+        self.assertLess(time.perf_counter() - t, 3)
+
+    def test_sem_curtidas_ou_sem_a_media_fica_como_antes(self):
+        nota = np.array([0.1, 0.7], np.float32)
+        self.assertIsNone(visual.perfil_gosto(self.grupo(0, 1), np.ones(0), self.grupo(9, -1), np.ones(9)))
+        with patch.object(visual, "MEDIA", None):
+            self.assertIsNone(visual.perfil_gosto(self.grupo(9, 1), np.ones(9), self.grupo(9, -1), np.ones(9)))
+        np.testing.assert_array_equal(visual.ajustar_gosto(None, self.grupo(2, 1), nota), nota)
+
+
+class FiltroIATests(unittest.TestCase):
+    """Só a regra: as redes são trocadas por notas prontas."""
+    def setUp(self):
+        self.c = server.db()
+        self.addCleanup(self.c.close)
+        for table in ("pins", "saves", "focus", "probes"):
+            self.c.execute(f"DELETE FROM {table}")
+        self.c.commit()
+
+    def pin(self, sig, **cols):
+        dados = json.dumps({"sig": sig, "thumb": f"https://i.pinimg.com/236x/{sig}.jpg"})
+        self.c.execute("INSERT INTO pins(sig,data,added,shown) VALUES(?,?,?,0)", (sig, dados, time.time()))
+        for k, v in cols.items():
+            self.c.execute(f"UPDATE pins SET {k}=? WHERE sig=?", (v, sig))
+        self.c.commit()
+        return dados
+
+    def ai(self, sig):
+        return self.c.execute("SELECT ai FROM pins WHERE sig=?", (sig,)).fetchone()[0]
+
+    def analisar(self, sig, dados, a, b=None):
+        with patch.object(visual, "fetch_image", return_value=None) as baixa, \
+                patch.object(server.ia, "analisar", return_value=(a, b)):
+            ok = server.ia_analisar(sig, dados)
+        return ok, baixa
+
+    def test_segunda_rede_so_e_pulada_quando_a_resposta_ja_e_firme(self):
+        self.assertLess(server.ia.nota(server.ia.DESCARTE), 0.5)
+        self.assertGreater(server.ia.nota(server.ia.CERTEZA), server.ia.CORTE)
+
+    def test_ia_some_e_real_fica(self):
+        self.analisar("falsa", self.pin("falsa"), 8, 8)
+        self.analisar("real", self.pin("real"), -9)
+        self.assertEqual((self.ai("falsa"), self.ai("real")), (2, 0))
+
+    def test_analisa_a_versao_maior_da_imagem(self):
+        _, baixa = self.analisar("x", self.pin("x"), -9)
+        self.assertIn("/736x/", baixa.call_args[0][0])
+
+    def test_nunca_esconde_o_que_voce_curtiu_salvou_ou_desmarcou(self):
+        self.c.execute("INSERT INTO saves(sig,collection_id,file,saved_at) VALUES('salvo',1,'',0)")
+        for sig, cols in (("curtido", {"status": "liked"}), ("salvo", {}), ("desmarcado", {"ai": -1})):
+            dados = self.pin(sig, **cols)
+            self.analisar(sig, dados, 8, 8)
+            self.assertNotEqual(self.ai(sig), 2, sig)
+            nota = self.c.execute("SELECT ia_nota FROM pins WHERE sig=?", (sig,)).fetchone()[0]
+            self.assertGreater(nota, server.ia.CORTE)   # foi mesmo analisado, e mesmo assim ficou
+
+    def test_falha_de_rede_tenta_de_novo_depois(self):
+        dados = self.pin("x")
+        with patch.object(visual, "fetch_image", side_effect=TimeoutError):
+            self.assertFalse(server.ia_analisar("x", dados))
+        self.assertEqual(server.ia_proximo(self.c)["sig"], "x")
+
+    def test_tela_passa_na_frente_e_recebe_o_que_esconder(self):
+        for s in ("fila", "tela", "falsa"):
+            self.pin(s)
+        self.c.execute("UPDATE pins SET ai=2, ia_nota=0.99 WHERE sig='falsa'")
+        self.c.commit()
+        with patch.object(server.ia, "ENABLED", True):
+            r = server.ia_tela(["tela", "falsa"])
+        self.addCleanup(server._ia_tela.clear)
+        self.assertEqual(r, {"hide": ["falsa"], "wait": 1})
+        self.assertEqual(server.ia_proximo(self.c)["sig"], "tela")
 
 
 if __name__ == "__main__":

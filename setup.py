@@ -1,5 +1,5 @@
 """Instala o aprendizado visual: cria .venv, instala onnxruntime/numpy/pillow e baixa o modelo CLIP (~85 MB)
-e os dois modelos que reconhecem imagem de IA (~100 MB, ver ia.py).
+e os dois modelos que reconhecem imagem de IA (~115 MB, ver ia.py).
 Roda uma vez só (o iniciar.bat chama sozinho). Se falhar, o PinLocal funciona do mesmo jeito, só com as tags.
 """
 import glob
@@ -21,20 +21,23 @@ CHECK = "import onnxruntime, numpy, PIL; print('ok')"
 def baixar_ia():
     """Modelos do filtro de IA, conferidos pelo hash. Sem eles o filtro usa só o texto do pin."""
     import ast
-    with open(os.path.join(ROOT, "ia.py"), encoding="utf-8") as f:   # lê a lista sem importar (o numpy só existe na .venv)
-        lista = next(ast.literal_eval(n.value) for n in ast.parse(f.read()).body
-                     if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "MODELOS")
-    for nome, url, sha in lista.values():
+    with open(os.path.join(ROOT, "ia.py"), encoding="utf-8") as f:   # lê os valores sem importar (o numpy só existe na .venv)
+        v = {getattr(n.targets[0], "id", ""): n.value for n in ast.parse(f.read()).body if isinstance(n, ast.Assign)}
+    base = ast.literal_eval(v["_URL"])
+    for nome, arquivo, sha in ast.literal_eval(v["MODELOS"]).values():
         destino = os.path.join(ROOT, "models", nome)
         if os.path.exists(destino):
             continue
         print(f"Baixando {nome} (filtro de imagem feita por IA)…")
         try:
-            urllib.request.urlretrieve(url, destino + ".part")
+            urllib.request.urlretrieve(base + arquivo, destino + ".part")
             with open(destino + ".part", "rb") as f:
                 if hashlib.file_digest(f, "sha256").hexdigest() != sha:
                     raise ValueError("arquivo diferente do esperado")
             os.replace(destino + ".part", destino)
+            velho = destino.replace("-i8", "")      # versão lenta, de antes
+            if os.path.exists(velho):
+                os.remove(velho)
         except Exception as e:  # noqa: BLE001
             print(f"  [!] não deu: {e}. O filtro de IA fica só com o texto; rode setup.py de novo depois.")
             if os.path.exists(destino + ".part"):

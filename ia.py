@@ -2,8 +2,9 @@
 
 Usa as mesmas duas redes da extensão Peneira (https://github.com/batatinhafcbatatinha-pixel/peneira):
   principal: ViT-S de 384 px, olha as marcas que o gerador deixa nos pixels
-  reforco:   SwinV2-B de 256 px, mais lenta, só entra quando a principal não descarta sozinha
-Redes de s-gehring, treinadas com o OpenFake, CC BY-NC 4.0 (uso não comercial).
+  reforco:   SwinV2-B de 256 px, mais lenta, só entra quando a principal fica em dúvida
+Redes de s-gehring, treinadas com o OpenFake, CC BY-NC 4.0 (uso não comercial). Os arquivos são os da Peneira,
+convertidos pra int8: quase 2x mais rápidos que os originais, com o mesmo acerto.
 Se os modelos não estiverem baixados, o filtro fica só com o texto do pin.
 """
 import importlib.util
@@ -15,16 +16,16 @@ import visual
 
 np, Image = getattr(visual, "np", None), getattr(visual, "Image", None)
 PASTA = os.path.join(visual.ROOT, "models")
+_URL = "https://raw.githubusercontent.com/batatinhafcbatatinha-pixel/peneira/fc127650f2a5175ea297f15441db7e326efd87c0/ext/modelo/"
 MODELOS = {
-    "principal": ("ia-principal.onnx", "https://huggingface.co/s-gehring/detectra-openfake/resolve/"
-                  "a3da31d2ee3c45627c33e0a500f292592fb44f64/model.onnx",
-                  "847a121c98517657f3a0279217ee074a4e69e45f97a20227d730d1928e0d2dac"),
-    "reforco": ("ia-reforco.onnx", "https://huggingface.co/s-gehring/openfake-swinv2b/resolve/"
-                "7bd153808eaf831552426bf58738d1650b86a36c/model.onnx",
-                "72515d5f4bad72ae1bfd229987e0255d495e74d56a28d2113138ee79cffc63b0"),
+    "principal": ("ia-principal-i8.onnx", "principal.onnx",
+                  "0b6d4342a9ae6f9edb49714d06779bebbc14e9427455fca9c94119dfa6515ec7"),
+    "reforco": ("ia-reforco-i8.onnx", "reforco.onnx",
+                "f66d79d4efee9764d71858a7ef0e72ddc00d1d4761bb927639b35d1404eced55"),
 }
 CORTE = 0.8           # nota a partir da qual o pin some
-DESCARTE = -4.0       # abaixo disso a principal já basta
+DESCARTE = -4.0       # abaixo disso é foto real, sem precisar da segunda rede
+CERTEZA = 6.7         # acima disso é IA (nota 0,98), sem precisar da segunda rede
 OCIOSO = 180          # segundos parado até devolver a memória
 
 ENABLED = bool(visual.HAVE_PIL and importlib.util.find_spec("onnxruntime")
@@ -44,7 +45,7 @@ def _sessao(nome):
         if nome not in _sess:
             import onnxruntime as ort
             so = ort.SessionOptions()
-            so.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 2)
+            so.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
             _sess[nome] = ort.InferenceSession(os.path.join(PASTA, MODELOS[nome][0]), so, providers=["CPUExecutionProvider"])
         if _timer:
             _timer.cancel()
@@ -75,10 +76,16 @@ def prep_reforco(img):
 def analisar(img):
     """PIL.Image -> (a, b): saída crua das duas redes; b é None quando a principal bastou."""
     img = img.convert("RGB")
-    a = float(_sessao("principal").run(["logits"], {"pixel_values": prep_principal(img), "video": np.array([False])})[0].ravel()[0])
-    if a <= DESCARTE:
+    a = _rodar("principal", prep_principal(img))
+    if a <= DESCARTE or a >= CERTEZA:
         return a, None
-    return a, float(_sessao("reforco").run(["logits"], {"pixel_values": prep_reforco(img)})[0].ravel()[0])
+    return a, _rodar("reforco", prep_reforco(img))
+
+
+def _rodar(nome, x):
+    s = _sessao(nome)      # abrir a rede demora: fica fora da vez, pra não segurar o feed
+    with visual.VEZ:
+        return float(s.run(["logits"], {"pixel_values": x})[0].ravel()[0])
 
 
 def nota(a, b=None):
