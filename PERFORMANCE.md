@@ -73,3 +73,33 @@ The scripts lived in the session scratchpad. They are described here so the runs
   them would save almost nothing.
 - About 375 MB of private bytes is committed as soon as numpy is imported (thread buffers). It is
   not part of the working set, so it was left alone.
+
+## 2026-12-30 — taste ranking and AI filter
+
+Windows 11, i5-4210U (2 cores, 4 threads).
+
+**Ranking.** 60 simulated users, each made of 3 public Pinterest boards on different topics (24 boards, 624
+images). Some pins are "liked", others from other people's boards on the same topics are "rejected", and the
+ranking has to find the rest. Not measured with a real user's history. AP is average precision; "top 20" is how
+many of the first 20 belong to the user. The mean vector used here came from images outside the test.
+
+| Likes + rejections | AP before | AP after | Top 20 before | Top 20 after |
+|---|---|---|---|---|
+| 6 + 6 | 0.538 | 0.585 | 75% | 78% |
+| 15 + 15 | 0.626 | 0.697 | 85% | 88% |
+| 24 + 24 | 0.620 | 0.697 | 82% | 88% |
+| 36 + 36 | 0.630 | 0.729 | 78% | 86% |
+
+**Other image networks.** Same test, same neutral scoring for all (mean removed, likes minus rejections),
+36 + 36. CLIP stays: it ranks best and is about twice as fast.
+
+| Network (int8) | AP | Time per image, 3 threads |
+|---|---|---|
+| CLIP ViT-B/32 (current) | 0.754 | 447 ms |
+| SigLIP 2 B/32 256 | 0.662 | 977 ms |
+| DINOv2 small | 0.650 | 943 ms |
+
+The last two were timed while other tests ran, so their times are upper bounds.
+
+**AI filter.** The int8 files take about 1.3 s + 2.4 s per image, against 2.8 s + 4.2 s for the originals (these
+with 2 threads). CLIP and the filter now take turns on the CPU instead of running at the same time.

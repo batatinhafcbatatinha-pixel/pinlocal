@@ -553,7 +553,7 @@ def visual_profile(c):
     if key == _vcache["key"]:
         return _vcache
     if not visual.ENABLED:
-        _vcache.update(key=key, t=time.time(), clusters=[], pos=None, pos_w=None, neg=None, neg_w=None)
+        _vcache.update(key=key, t=time.time(), clusters=[], pos=None, pos_w=None, neg=None, neg_w=None, gosto=None)
         return _vcache
     np = visual.np
     mults = term_mults(c)
@@ -570,6 +570,7 @@ def visual_profile(c):
         elif nw < 0 and r["status"] == "disliked":
             neg_vecs.append(v)
             neg_w.append(abs(nw))
+    n_rej = len(neg_vecs)     # só rejeição de verdade ensina o gosto; "É IA" não quer dizer que o estilo é ruim
     # Inclui marcações "É IA" (ai=1) como repulsão suave no espaço visual
     for r in c.execute("SELECT emb FROM pins WHERE ai=1 AND length(emb)>0"):
         neg_vecs.append(visual.from_blob(r["emb"]))
@@ -598,7 +599,8 @@ def visual_profile(c):
             cl["phrases"] = phrases
             cl["label"] = phrases[0] if phrases else f"estilo #{len(clusters) + 1}"
             clusters.append(cl)
-    _vcache.update(key=key, t=time.time(), clusters=clusters, pos=pos, pos_w=pw_arr, neg=neg, neg_w=nw_arr)
+    _vcache.update(key=key, t=time.time(), clusters=clusters, pos=pos, pos_w=pw_arr, neg=neg, neg_w=nw_arr,
+                   gosto=visual.perfil_gosto(pos, pw_arr, neg[:n_rej], nw_arr[:n_rej]))
     return _vcache
 
 
@@ -1289,6 +1291,7 @@ def _taste_scores(c, cands, weights, jitter, queries=None):
             mat, vp["pos"], vp["pos_w"], vp["clusters"],
             neg=vp["neg"], neg_w=vp["neg_w"], sess=sess_v, sess_w=sess_w)
         has_sess = sess_v is not None and len(sess_v) > 0
+        base = visual.np.empty(len(idx), visual.np.float32)
         for j, i in enumerate(idx):
             p_sim = float(ps[j])
             s_sim = float(ss[j])
@@ -1301,9 +1304,11 @@ def _taste_scores(c, cands, weights, jitter, queries=None):
                 v_tot = 0.84 * p_cal + 0.16 * s_cal - 1.15 * float(neg_pen[j])
             else:
                 v_tot = p_cal - 1.15 * float(neg_pen[j])
-            if float(neg_max[j]) > 0.90 and (float(neg_max[j]) - p_sim) > 0.03:
-                v_tot = -1.0
-            vis_cal[i] = v_tot
+            base[j] = v_tot
+        for j, (i, v_tot) in enumerate(zip(idx, visual.ajustar_gosto(vp["gosto"], mat, base))):
+            if float(neg_max[j]) > 0.90 and (float(neg_max[j]) - vis_pos[i]) > 0.03:
+                v_tot = -1.0          # quase igual a algo que você rejeitou
+            vis_cal[i] = float(v_tot)
 
     out = []
     for i, (p, _) in enumerate(cands):

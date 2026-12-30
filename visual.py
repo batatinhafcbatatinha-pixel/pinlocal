@@ -35,6 +35,7 @@ except Exception as e:  # noqa: BLE001
 
 _sess = None
 _sess_lock = threading.Lock()
+VEZ = threading.Lock()   # uma rede por vez no processador (CLIP e filtro de IA): juntas, as duas ficam bem mais lentas
 _idle_timer = None
 IDLE_RELEASE = 600   # seconds without embedding before the model (~100 MB of RAM) is released
 DIM = 512
@@ -91,7 +92,8 @@ def fetch_image(url):
 def embed(images):
     """Lista de PIL.Image -> matriz (n, 512) normalizada (float32)."""
     x = np.stack([_prep(i) for i in images])
-    e = _session().run(None, {"pixel_values": x})[0].astype(np.float32)
+    with VEZ:
+        e = _session().run(None, {"pixel_values": x})[0].astype(np.float32)
     return e / np.linalg.norm(e, axis=1, keepdims=True)
 
 
@@ -264,3 +266,77 @@ def multi_visual_scores(cand, pos, pos_w, clusters, neg=None, neg_w=None, sess=N
         neg_pen = 0.55 * np.maximum(neg_topk - 0.52, 0.0) + 0.45 * margin_pen
 
     return pos_score, sess_score, neg_pen, neg_max, best_cluster
+
+
+
+# ------------------------------------------------- ajuste fino do gosto
+# Todo vetor do CLIP carrega uma parte comum a qualquer imagem, que faz tudo parecer meio parecido. Tirar essa
+# média deixa só o que diferencia uma imagem da outra (parte 1). Com rejeições suficientes, uma regressão aprende
+# o que separa o que você curte do que rejeita dentro dos mesmos temas (parte 2). Medidas em PERFORMANCE.md.
+GOSTO_MIN = 6          # curtidas e rejeições necessárias, de cada, pra ligar a parte 2
+GOSTO_MAX = 300        # usa no máximo as de maior peso (as mais recentes), pra treinar em milissegundos
+GOSTO_REG = 0.03       # quanto maior, mais cauteloso
+GOSTO_PESO = 0.35      # peso da parte 2 na nota
+GOSTO_MEIO = 0.2       # semelhança sem a média que não ajuda nem atrapalha
+GOSTO_PISO = -0.2      # o ajuste só reordena: não derruba um pin até o limite que esconde
+
+try:
+    MEDIA = np.load(os.path.join(ROOT, "clip-media.npy")).astype(np.float32)   # média de 624 pins variados
+except Exception:  # noqa: BLE001
+    MEDIA = None
+
+
+def _sem_media(x):
+    x = x - MEDIA
+    return x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-6)
+
+
+def _top3(cand, ref):
+    return np.sort(cand @ ref.T, axis=1)[:, -3:].mean(axis=1)
+
+
+def treinar_gosto(pos, pos_w, neg, neg_w):
+    """Regressão ridge entre curtidas (+1) e rejeições (-1), com os dois lados pesando igual.
+    Retorna (centro, direção) ou None se ainda faltam exemplos."""
+    if min(len(pos), len(neg)) < GOSTO_MIN:
+        return None
+    lados, pesos = [], []
+    for x, w in ((pos, pos_w), (neg, neg_w)):
+        i = np.argsort(-w, kind="stable")[:GOSTO_MAX]
+        w = np.maximum(w[i], 1e-3).astype(np.float64)
+        lados.append(x[i])
+        pesos.append(w / w.sum() / 2)
+    x, w = np.concatenate(lados).astype(np.float64), np.concatenate(pesos)
+    y = np.concatenate([np.ones(len(lados[0])), -np.ones(len(lados[1]))])
+    centro = w @ x
+    x = x - centro
+    escala = float(w @ (x ** 2).sum(1)) or 1.0
+    a = np.linalg.solve(x @ x.T / escala + GOSTO_REG * np.diag(1 / w), y)
+    return centro.astype(np.float32), (x.T @ a / escala).astype(np.float32)
+
+
+def nota_gosto(modelo, cand):
+    """-1 (você rejeitaria) a 1 (você curtiria)."""
+    centro, direcao = modelo
+    return np.tanh(1.5 * ((cand - centro) @ direcao))
+
+
+def perfil_gosto(pos, pos_w, neg, neg_w):
+    """Prepara o ajuste uma vez por mudança de gosto. None = sem a média (arquivo faltando) ou sem curtidas."""
+    if MEDIA is None or not len(pos):
+        return None
+    return {"pos": _sem_media(pos), "neg": _sem_media(neg) if len(neg) else None,
+            "modelo": treinar_gosto(pos, pos_w, neg, neg_w)}
+
+
+def ajustar_gosto(perfil, cand, nota):
+    """Soma o ajuste à nota visual (n,) dos candidatos (n,512)."""
+    if perfil is None:
+        return nota
+    c = _sem_media(cand)
+    d = _top3(c, perfil["pos"]) - GOSTO_MEIO
+    if perfil["neg"] is not None:
+        d = d - 0.5 * _top3(c, perfil["neg"])
+    if perfil["modelo"] is not None:
+        d = d + GOSTO_PESO * nota_gosto(perfil["modelo"], cand)
+    return np.maximum(nota + d, np.minimum(nota, GOSTO_PISO))
