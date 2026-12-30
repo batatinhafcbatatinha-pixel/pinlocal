@@ -23,7 +23,7 @@ def baixar_ia():
     import ast
     with open(os.path.join(ROOT, "ia.py"), encoding="utf-8") as f:   # lê a lista sem importar (o numpy só existe na .venv)
         lista = next(ast.literal_eval(n.value) for n in ast.parse(f.read()).body
-                     if isinstance(n, ast.Assign) and n.targets[0].id == "MODELOS")
+                     if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "MODELOS")
     for nome, url, sha in lista.values():
         destino = os.path.join(ROOT, "models", nome)
         if os.path.exists(destino):
