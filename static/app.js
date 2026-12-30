@@ -110,7 +110,7 @@ function card(p, opts) {
         <div class="row bottom">
           <button data-act="like" title="Mostrar mais disso">👍<span class="lbl"> Mais</span></button>
           <button data-act="dislike" title="Mostrar menos disso">👎<span class="lbl"> Menos</span></button>
-          ${opts.local ? "" : `<button data-act="ai" title="É conteúdo de IA: esconde e aprende a esconder parecidos">🤖<span class="lbl"> É IA</span></button>`}
+          ${opts.local ? "" : `<button data-act="ai" title="É conteúdo de IA: esconde">🤖<span class="lbl"> É IA</span></button>`}
         </div>
       </div>
     </div>
@@ -185,7 +185,7 @@ async function onCardClick(e, el, p, opts) {
     if (p.status === "disliked" && !opts.local) dismiss(el, p);
   }
   if (act === "ai" && await setAI(p, true))
-    dismiss(el, p, "Marcado como IA. Vou esconder imagens quase iguais a essa.", () => setAI(p, false));
+    dismiss(el, p, "Marcado como IA.", () => setAI(p, false));
   if (act === "remove") {
     await api("/api/unsave", { sig: p.sig, collection_id: opts.collectionId });
     el.classList.add("gone"); setTimeout(() => el.remove(), 250);
@@ -203,6 +203,28 @@ async function setStatus(p, action) {
 async function setAI(p, on) {
   try { await api("/api/ai", { sig: p.sig, on }); p.ai = on; return true; }
   catch (err) { toast(err.message); return false; }
+}
+
+// Pins já na tela somem quando a análise de IA (em segundo plano no PC) termina.
+const iaVistos = new Set();   // já resolvidos ou desfeitos: não pergunta de novo
+async function vigiarIA() {
+  let espera = 15000;
+  try {
+    const cards = document.hidden || location.pathname !== "/" ? [] : [...document.querySelectorAll(".card[data-sig]")]
+      .filter(el => !iaVistos.has(el.dataset.sig) && el.getBoundingClientRect().bottom > -300)
+      .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).slice(0, 60);
+    if (cards.length) {
+      const r = await api("/api/ai/tela", { sigs: cards.map(el => el.dataset.sig) });
+      for (const el of cards) {
+        const p = pins.get(el.dataset.sig);
+        if (!p || !r.hide.includes(p.sig)) continue;
+        iaVistos.add(p.sig);
+        dismiss(el, p, "Parece feita por IA.", () => setAI(p, false));
+      }
+      if (r.wait) espera = 4000;
+    }
+  } catch { /* servidor fechado: tenta depois */ }
+  setTimeout(vigiarIA, espera);
 }
 
 function dismiss(el, p, msg = "Beleza, vou mostrar menos coisas assim.", undo = () => setStatus(p, "clear")) {
@@ -321,7 +343,7 @@ function openPin(p, opts = {}) {
         <button class="primary" data-act="save">${opts.local ? "Salvar em…" : "Salvar"}</button>
         <button data-a="like">👍 Mais</button><button data-a="dislike">👎 Menos</button>
         <button data-a="similar">Buscar parecidos</button>
-        <button data-a="ai" title="É conteúdo de IA: esconde parecidos">🤖 É IA</button>
+        <button data-a="ai" title="É conteúdo de IA: esconde">🤖 É IA</button>
         <button data-a="why">Por que estou vendo isso?</button>
         <button data-a="focus" title="Diga qual parte dessa imagem você curtiu">O que chamou atenção?</button>
       </div>
@@ -374,7 +396,7 @@ function openPin(p, opts = {}) {
         sync();
         if (p.ai) { toast("Marcado como IA", async () => { await setAI(p, false); sync(); });
           document.querySelectorAll(`.card[data-sig="${p.sig}"]`).forEach(el => !opts.local && dismiss(el, p,
-            "Marcado como IA. Vou esconder imagens quase iguais a essa.", () => setAI(p, false))); }
+            "Marcado como IA.", () => setAI(p, false))); }
       }
       return;
     }
@@ -394,12 +416,11 @@ async function muteTerm(term, el) {
 function aiLine(ai) {
   if (!ai) return "";
   if (ai.flag) return `<div class="neg-note">Filtro de IA: <b>${esc(ai.flag)}</b> (seria escondido)</div>`;
-  if (ai.marks < ai.need) return `<div class="muted">Filtro de IA visual: ainda aprendendo (${ai.marks}/${ai.need} pins marcados “É IA”)</div>`;
-  if (ai.ai_sim == null) return `<div class="muted">Filtro de IA: sem vetor visual pra esse pin ainda</div>`;
-  const close = ai.ai_sim >= ai.threshold - 0.05;
-  return `<div class="${close ? "neg-note" : "muted"}">Filtro de IA: semelhança com o que você marcou ${Math.round(ai.ai_sim * 100)}%
-    (esconde a partir de ${Math.round(ai.threshold * 100)}% e se for mais parecido com IA do que com seus favoritos, ${Math.round(ai.real_sim * 100)}%)
-    ${close ? "— passou raspando" : ""}</div>`;
+  if (!ai.on) return `<div class="muted">Filtro de IA pela imagem: modelos não baixados (rode setup.py). Só o texto está valendo.</div>`;
+  if (ai.nota == null) return `<div class="muted">Filtro de IA: essa imagem ainda não foi analisada</div>`;
+  if (ai.nota < 0) return `<div class="muted">Filtro de IA: não deu pra analisar essa imagem</div>`;
+  const close = ai.nota >= ai.corte - 0.2;
+  return `<div class="${close ? "neg-note" : "muted"}">Filtro de IA: ${Math.round(ai.nota * 100)}% de chance de ser IA (esconde a partir de ${Math.round(ai.corte * 100)}%)</div>`;
 }
 
 async function showWhy(box, p) {
@@ -634,8 +655,9 @@ async function profileModal() {
     Tag sem sentido? Clique no × pra apagar ela do seu gosto.</p>
     ${visualBox(p.visual)}
     <p><b>Filtro de IA</b><br><span class="muted">O Pinterest só filtra IA pra quem está logado, então o PinLocal filtra sozinho:
-      esconde pins com “midjourney”, “ai-generated”, “gerada com IA” e parecidos no texto, e aprende pelo visual com o
-      que você marca 🤖 “É IA” (${p.ai.marked} marcados${p.ai.marked < p.ai.need ? `, o visual começa com ${p.ai.need}` : ""}).
+      esconde pins com “midjourney”, “ai-generated”, “gerada com IA” e parecidos no texto, e analisa cada imagem neste PC
+      com um modelo que reconhece as marcas dos geradores ${p.ai.on ? `(${p.ai.seen} analisadas)` : "(modelos não baixados: rode setup.py)"}.
+      Errou? Use “Desfazer” ou marque 🤖 “É IA” no que passar (${p.ai.marked} marcados).
       ${p.ai.hidden} pins escondidos até agora.</span></p>
     ${groups ? `<h3>Grupos de imagens parecidas</h3><p class="muted">Suas fotos curtidas/salvas agrupadas pelo visual.
       Cada grupo vira buscas pelas tags que as fotos dele têm em comum.</p>${groups}` : ""}
@@ -693,3 +715,4 @@ $("#phoneBtn").onclick = async () => {
 };
 if (window.matchMedia("(hover: none)").matches || location.hostname !== "127.0.0.1") $("#phoneBtn").classList.add("hidden");
 route();
+vigiarIA();

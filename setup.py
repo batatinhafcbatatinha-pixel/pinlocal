@@ -1,7 +1,9 @@
-"""Instala o aprendizado visual: cria .venv, instala onnxruntime/numpy/pillow e baixa o modelo CLIP (~85 MB).
+"""Instala o aprendizado visual: cria .venv, instala onnxruntime/numpy/pillow e baixa o modelo CLIP (~85 MB)
+e os dois modelos que reconhecem imagem de IA (~100 MB, ver ia.py).
 Roda uma vez só (o iniciar.bat chama sozinho). Se falhar, o PinLocal funciona do mesmo jeito, só com as tags.
 """
 import glob
+import hashlib
 import os
 import shutil
 import subprocess
@@ -14,6 +16,29 @@ PY = os.path.join(VENV, "Scripts", "python.exe") if os.name == "nt" else os.path
 MODEL = os.path.join(ROOT, "models", "clip-vision-q.onnx")
 MODEL_URL = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_quantized.onnx"
 CHECK = "import onnxruntime, numpy, PIL; print('ok')"
+
+
+def baixar_ia():
+    """Modelos do filtro de IA, conferidos pelo hash. Sem eles o filtro usa só o texto do pin."""
+    import ast
+    with open(os.path.join(ROOT, "ia.py"), encoding="utf-8") as f:   # lê a lista sem importar (o numpy só existe na .venv)
+        lista = next(ast.literal_eval(n.value) for n in ast.parse(f.read()).body
+                     if isinstance(n, ast.Assign) and n.targets[0].id == "MODELOS")
+    for nome, url, sha in lista.values():
+        destino = os.path.join(ROOT, "models", nome)
+        if os.path.exists(destino):
+            continue
+        print(f"Baixando {nome} (filtro de imagem feita por IA)…")
+        try:
+            urllib.request.urlretrieve(url, destino + ".part")
+            with open(destino + ".part", "rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != sha:
+                    raise ValueError("arquivo diferente do esperado")
+            os.replace(destino + ".part", destino)
+        except Exception as e:  # noqa: BLE001
+            print(f"  [!] não deu: {e}. O filtro de IA fica só com o texto; rode setup.py de novo depois.")
+            if os.path.exists(destino + ".part"):
+                os.remove(destino + ".part")
 
 
 def works():
@@ -55,6 +80,7 @@ def main():
         os.makedirs(os.path.dirname(MODEL), exist_ok=True)
         urllib.request.urlretrieve(MODEL_URL, MODEL + ".part")
         os.replace(MODEL + ".part", MODEL)
+    baixar_ia()
     print("Pronto." if works() else "Terminado com avisos (veja acima).")
 
 

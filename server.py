@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, unquote
 
+import ia
 import net
 import pinterest
 import reddit
@@ -84,6 +85,8 @@ with db() as _c:
         _c.execute("ALTER TABLE pins ADD COLUMN status_at REAL")  # quando curtiu/rejeitou (antigos: usa 'added')
     if "ai" not in _cols:
         _c.execute("ALTER TABLE pins ADD COLUMN ai INTEGER DEFAULT 0")  # 1 = você marcou "É IA"; 2 = filtro escondeu
+    if "ia_nota" not in _cols:
+        _c.execute("ALTER TABLE pins ADD COLUMN ia_nota REAL")   # chance de ser IA (ia.py); NULL = não analisado; -1 = falhou
     for _col, _typ in (("opens", "INTEGER DEFAULT 0"),   # quantas vezes abriu o pin
                        ("dwell", "REAL DEFAULT 0"),        # segundos olhando o pin aberto (somados)
                        ("opened_at", "REAL"),
@@ -846,9 +849,10 @@ def slot_rates(c):
 # ------------------------------------------------- filtro de conteúdo de IA
 # O Pinterest só filtra IA pra conta logada (e não manda nenhuma marcação de IA pro visitante anônimo).
 # 1) Texto: só termos inequívocos ("midjourney", "ai-generated", "gerada com IA", #aiart...). Esconde.
-# 2) Visual: aprende SÓ com o que você marca "É IA" (os pins achados pelo texto não servem de exemplo:
-#    testando, o detector aprendia o assunto deles, batom e academia, e não o "jeito" de IA).
-#    Esconde o que é quase igual a algo marcado e mais parecido com isso do que com seus favoritos.
+# 2) Imagem: duas redes treinadas pra achar as marcas que o gerador deixa nos pixels (ia.py). Roda em segundo
+#    plano; pin que já está na tela some quando a análise termina.
+# O que você marca "É IA" some na hora e continua pesando contra parecidos no "Meu gosto". Desmarcar um pin
+# também vale: ele não é mais escondido (ai=-1).
 AI_TEXT = re.compile(
     r"(midjourney|stable ?diffusion|\bai[- ]generated\b|\bgenerated (by|with|using) (an )?ai\b|\bmade (with|by|using) ai\b"
     r"|#ai(art|artwork|generated|girl|model|influencer|photo|photography|beauty|woman|women|creator)\b|#midjourney"
@@ -856,11 +860,6 @@ AI_TEXT = re.compile(
     r"|\b(feit|criad)[oa]s? (por|com) (ia|ai|intelig[eê]ncia artificial)\b"
     r"|\b(arte|imagem|foto|modelo|influencer|garota|mulher) (de|com|por|feita com|gerada por) (ia|ai)\b"
     r"|\bai (art|artwork|influencer|model|girl)\b|\b(arte|garota|mulher|modelo|influencer) (ia|ai)\b|\bnano banana\b)", re.I)
-AI_MIN_MARKS = 5       # o visual só entra depois de 5 pins marcados "É IA"
-AI_SIM = 0.88          # quase igual a um pin marcado...
-AI_MARGIN = 0.03       # ... e mais parecido com ele do que com seus favoritos
-_aicache = {"key": None, "A": None, "P": None, "n": 0}
-
 
 def ai_text(pin):
     m = AI_TEXT.search(" | ".join([pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:500]]
@@ -868,50 +867,86 @@ def ai_text(pin):
     return m.group(0) if m else None
 
 
-def ai_model(c):
-    key = _taste_key(c)
-    if key != _aicache["key"]:
-        np = visual.np if visual.ENABLED else None
-        A = [r["emb"] for r in c.execute("SELECT emb FROM pins WHERE ai=1 AND length(emb)>0")] if np else []
-        P = [r["emb"] for r, pw, _ in taste_rows(c) if pw > 0 and r["emb"]] if np else []
-        _aicache.update(key=key, n=len(A),
-                        A=np.stack([visual.from_blob(e) for e in A]) if len(A) >= AI_MIN_MARKS else None,
-                        P=np.stack([visual.from_blob(e) for e in P]) if P else None)
-    return _aicache
-
-
 def ai_check(c, items):
-    """items: [(pin, emb)] -> lista de motivo (None = ok, 'texto: ...' ou 'visual') e detalhes do visual."""
-    m = ai_model(c)
-    out, info = [None] * len(items), [None] * len(items)
-    if m["A"] is not None and visual.ENABLED:
-        idx = [i for i, (_, emb) in enumerate(items) if emb]
-        if idx:
-            V = visual.np.stack([visual.from_blob(items[i][1]) for i in idx])
-            amax = (V @ m["A"].T).max(axis=1)
-            if m["P"] is not None:
-                ps = V @ m["P"].T
-                k = min(3, ps.shape[1])
-                rmean = visual.np.sort(ps, axis=1)[:, -k:].mean(axis=1)
-            else:
-                rmean = visual.np.zeros(len(idx), visual.np.float32)
-            for j, i in enumerate(idx):
-                info[i] = {"ai_sim": round(float(amax[j]), 2), "real_sim": round(float(rmean[j]), 2)}
-    for i, (p, _) in enumerate(items):
+    """items: [(pin, nota)] -> lista de motivo (None = ok, 'texto: ...' ou 'imagem: 97%')."""
+    out = []
+    for p, nota in items:
         t = ai_text(p)
-        d = info[i]
-        out[i] = f"texto: “{t}”" if t else "visual" if d and d["ai_sim"] >= AI_SIM and \
-            d["ai_sim"] - d["real_sim"] >= AI_MARGIN else None
-    return out, info
+        out.append(f"texto: “{t}”" if t else f"imagem: {int(nota * 100)}%" if nota is not None and nota >= ia.CORTE else None)
+    return out
+
+
+_ia_tela = []          # pins que estão na tela agora: passam na frente
+_ia_wake = threading.Event()
+
+
+def ia_analisar(sig, data):
+    """Analisa um pin e guarda a nota. False = falha passageira (tenta depois)."""
+    try:
+        f = local_image(sig)
+        img = visual.Image.open(f) if f else visual.fetch_image(ia.url_grande(json.loads(data)["thumb"]))
+        nota = ia.nota(*ia.analisar(img))
+    except (net.Blocked, TimeoutError):
+        return False
+    except Exception as e:
+        print(f"[aviso] análise de IA falhou: {e}", file=sys.stderr)
+        nota = -1.0
+    with db_lock, db() as c:
+        c.execute("UPDATE pins SET ia_nota=? WHERE sig=?", (nota, sig))
+        if nota >= ia.CORTE:
+            c.execute("UPDATE pins SET ai=2, shown=1 WHERE sig=? AND ai=0 AND status='' "
+                      "AND NOT EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)", (sig,))
+    return True
+
+
+def ia_proximo(c):
+    """Próximo pin sem nota: primeiro os da tela, depois os que vão entrar no feed."""
+    for sig in list(_ia_tela):
+        r = c.execute("SELECT sig, data FROM pins WHERE sig=? AND ia_nota IS NULL AND ai=0", (sig,)).fetchone()
+        if r:
+            return r
+    return c.execute("SELECT sig, data FROM pins WHERE ia_nota IS NULL AND ai=0 AND shown=0 AND status='' "
+                     "ORDER BY added DESC LIMIT 1").fetchone()
+
+
+def ia_worker():
+    while True:
+        _ia_wake.wait(timeout=30)
+        _ia_wake.clear()
+        try:
+            while not net.paused():
+                with db_lock, db() as c:
+                    r = ia_proximo(c)
+                if not r:
+                    break
+                with net.background() if r["sig"] not in _ia_tela else contextlib.nullcontext():
+                    if not ia_analisar(r["sig"], r["data"]):
+                        break
+        except Exception:
+            traceback.print_exc()
+
+
+def ia_tela(sigs):
+    """A tela avisa quais pins mostra; responde quais esconder e quantos faltam analisar."""
+    sigs = [str(s) for s in sigs][:60]
+    if not ia.ENABLED or not sigs:
+        return {"hide": [], "wait": 0}
+    _ia_tela[:] = sigs
+    _ia_wake.set()
+    q = ",".join("?" * len(sigs))
+    with db_lock, db() as c:
+        hide = [r[0] for r in c.execute(f"SELECT sig FROM pins WHERE ai=2 AND ia_nota>=? AND sig IN ({q})", [ia.CORTE] + sigs)]
+        wait = c.execute(f"SELECT COUNT(*) FROM pins WHERE ia_nota IS NULL AND ai=0 AND sig IN ({q})", sigs).fetchone()[0]
+    return {"hide": hide, "wait": wait}
 
 
 def ai_drop(c, pins, info):
-    """Tira os pins de IA da lista (info: sig -> linha com emb/ai) e marca como escondidos."""
-    flags, _ = ai_check(c, [(p, info[p["sig"]]["emb"] if info.get(p["sig"]) else None) for p in pins])
+    """Tira os pins de IA da lista (info: sig -> linha com ia_nota/ai) e marca como escondidos."""
+    flags = ai_check(c, [(p, info[p["sig"]]["ia_nota"] if info.get(p["sig"]) else None) for p in pins])
     keep = []
     for p, f in zip(pins, flags):
         r = info.get(p["sig"])
-        if f or (r and r["ai"] == 1):
+        if (f and not (r and r["ai"] == -1)) or (r and r["ai"] == 1):
             c.execute("UPDATE pins SET ai=CASE WHEN ai=1 THEN 1 ELSE 2 END, shown=1 WHERE sig=?", (p["sig"],))
         else:
             keep.append(p)
@@ -1443,10 +1478,10 @@ def build_feed(n, retry=True, rd_used=None):
         topics = taste_topics(c, weights)
         dedup = Dedup(c)
         # Pega tanto os mais recentes quanto uma amostra dos antigos não vistos (nenhum tema fica esquecido)
-        recent_rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' AND ai=0 "
+        recent_rows = c.execute("SELECT sig, data, emb, phash, query, ia_nota FROM pins WHERE shown=0 AND status='' AND ai=0 "
                                 "ORDER BY added DESC LIMIT 900").fetchall()
         seen_sigs = {r["sig"] for r in recent_rows}
-        older_rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' AND ai=0 "
+        older_rows = c.execute("SELECT sig, data, emb, phash, query, ia_nota FROM pins WHERE shown=0 AND status='' AND ai=0 "
                                "ORDER BY added ASC LIMIT 450").fetchall()
         rows = list(recent_rows) + [r for r in older_rows if r["sig"] not in seen_sigs]
 
@@ -1458,7 +1493,7 @@ def build_feed(n, retry=True, rd_used=None):
                 continue
             cands.append((p, r["emb"]))
             meta.append(r)
-        flags, _ = ai_check(c, cands)
+        flags = ai_check(c, [(p, r["ia_nota"]) for (p, _), r in zip(cands, meta)])
         if any(flags):                     # conteúdo de IA: some do feed
             for f, (p, _) in zip(flags, cands):
                 if f:
@@ -1558,7 +1593,7 @@ def explain(sig):
         pin = get_pin(c, sig)
         if not pin:
             raise KeyError("pin desconhecido")
-        row = c.execute("SELECT query, emb, slot FROM pins WHERE sig=?", (sig,)).fetchone()
+        row = c.execute("SELECT query, emb, slot, ia_nota FROM pins WHERE sig=?", (sig,)).fetchone()
         weights = load_weights(c)
         topics = taste_topics(c, weights)
         phrases, words = features(pin)
@@ -1571,10 +1606,7 @@ def explain(sig):
         down = sorted(((t, w) for t, w in tags.items() if w < -0.05), key=lambda x: x[1])[:6]
         ti = pin_topic(pin, topics, row["query"])
         avoided = [t for t, ws in avoid_list(c) if t in phrases or ws <= words]
-        aif, aid = ai_check(c, [(pin, row["emb"])])
-        m = ai_model(c)
-        ai = {"flag": aif[0], "marks": m["n"], "need": AI_MIN_MARKS, "threshold": AI_SIM, "margin": AI_MARGIN,
-              **(aid[0] or {})}
+        ai = {"flag": ai_check(c, [(pin, row["ia_nota"])])[0], "on": ia.ENABLED, "nota": row["ia_nota"], "corte": ia.CORTE}
         similar = None
         if visual.ENABLED and row["emb"]:
             cand = [(r, pw) for r, pw, _ in taste_rows(c) if pw > 0 and r["emb"] and r["sig"] != sig]
@@ -1750,7 +1782,7 @@ def collection_feed(cid, page=0):
 def _rows_for(c, pins):
     out = {}
     for p in pins:
-        r = c.execute("SELECT status, emb, phash, ai FROM pins WHERE sig=?", (p["sig"],)).fetchone()
+        r = c.execute("SELECT status, emb, phash, ai, ia_nota FROM pins WHERE sig=?", (p["sig"],)).fetchone()
         out[p["sig"]] = r
     return out
 
@@ -2235,7 +2267,8 @@ class Handler(BaseHTTPRequestHandler):
                         groups = [{"phrases": t["phrases"], "size": t["size"]} for t in visual_topics(c)]
                         aic = {"marked": c.execute("SELECT COUNT(*) FROM pins WHERE ai=1").fetchone()[0],
                                "hidden": c.execute("SELECT COUNT(*) FROM pins WHERE ai=2").fetchone()[0],
-                               "need": AI_MIN_MARKS}
+                               "on": ia.ENABLED,
+                               "seen": c.execute("SELECT COUNT(*) FROM pins WHERE ia_nota>=0").fetchone()[0]}
                         emb = c.execute("SELECT COUNT(*) FROM pins WHERE length(emb)>0").fetchone()[0]
                         pos, _, neg = taste_vectors(c) if visual.ENABLED else ([], [], [])
                         vis = {"enabled": visual.ENABLED, "error": visual.ERROR, "embedded": emb,
@@ -2294,11 +2327,13 @@ class Handler(BaseHTTPRequestHandler):
                         c.execute("DELETE FROM interests WHERE topic=?", (b["topic"],))
                     taste_changed()
                     return self.send(200, {"ok": True})
+                if path == "/api/ai/tela":
+                    return self.send(200, ia_tela(b.get("sigs") or []))
                 if path == "/api/ai":
                     with db_lock, db() as c:
                         if not get_pin(c, b["sig"]):
                             raise KeyError("pin desconhecido")
-                        c.execute("UPDATE pins SET ai=?, shown=1 WHERE sig=?", (1 if b.get("on", True) else 0, b["sig"]))
+                        c.execute("UPDATE pins SET ai=?, shown=1 WHERE sig=?", (1 if b.get("on", True) else -1, b["sig"]))
                     taste_changed()
                     return self.send(200, {"ok": True, "ai": bool(b.get("on", True))})
                 if path == "/api/terms/mute":
@@ -2396,6 +2431,9 @@ def main():
         print()
     print("Aprendizado visual: " + ("ligado" if visual.ENABLED else f"desligado ({visual.ERROR})"))
     threading.Thread(target=background_worker, daemon=True).start()
+    if ia.ENABLED:
+        threading.Thread(target=ia_worker, daemon=True).start()
+        _ia_wake.set()
     wake.set()
     if "--no-browser" not in sys.argv:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
