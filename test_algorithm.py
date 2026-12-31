@@ -163,6 +163,41 @@ class DiversidadeTests(unittest.TestCase):
         self.assertEqual([p["sig"] for p in out], ["a", "outra", "copia", "sem_emb", "fora_do_banco"])
 
 
+class VideoTests(unittest.TestCase):
+    B = "https://v1.pinimg.com/videos/iht"
+
+    def achar(self, url, existem, hls=b""):
+        import pinterest
+        with patch.object(pinterest, "_exists", side_effect=lambda u: u in existem), \
+                patch.object(pinterest.net, "get_bytes", return_value=hls):
+            return pinterest.find_video(url)
+
+    def test_acha_o_endereco_que_existe(self):
+        antigo, novo = f"{self.B}/720p/v2/aa/bb/x.mp4", f"{self.B}/expMp4/v2/aa/bb/x_720w.mp4"
+        self.assertEqual(self.achar(antigo, {antigo}), antigo)
+        self.assertEqual(self.achar(antigo, {novo}), novo)
+        self.assertEqual(self.achar(novo, {antigo}), antigo)
+
+    def test_sem_720_usa_outra_largura_ou_hls_ou_desiste(self):
+        url, hls = f"{self.B}/720p/aa/x.mp4", f"{self.B}/hls/aa/x.m3u8"
+        lista = b"x_audio.m3u8\nx_240w.m3u8\nx_540w.m3u8\n"
+        p540, p240 = f"{self.B}/expMp4/aa/x_540w.mp4", f"{self.B}/expMp4/aa/x_240w.mp4"
+        self.assertEqual(self.achar(url, {hls, p240, p540}, lista), p540)
+        self.assertEqual(self.achar(url, {hls}, lista), hls)
+        self.assertIsNone(self.achar(url, set()))
+
+    def test_conserto_fica_guardado_no_pin(self):
+        c = server.db()
+        self.addCleanup(c.close)
+        c.execute("INSERT OR REPLACE INTO pins (sig, data) VALUES ('vid', ?)",
+                  (json.dumps({"sig": "vid", "video": "velho", "is_video": True}),))
+        c.commit()
+        with patch.object(server.pinterest, "find_video", return_value="novo"):
+            self.assertEqual(server.resolve_video("vid"), "velho")
+            self.assertEqual(server.resolve_video("vid", check=True), "novo")
+        self.assertEqual(server.get_pin(c, "vid")["video"], "novo")
+
+
 class FiltroIATests(unittest.TestCase):
     """Só a regra: as redes são trocadas por notas prontas."""
     def setUp(self):

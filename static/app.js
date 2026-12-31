@@ -131,6 +131,21 @@ async function videoSrc(p, opts = {}) {
   try { p.video = (await api(`/api/video?sig=${encodeURIComponent(p.sig)}`)).url; } catch { p.video = null; }
   return p.video;
 }
+// O endereço do vídeo pode não existir no Pinterest: na 1ª falha o servidor procura o certo; na 2ª, desiste.
+function repairVideo(v, p, opts, { onFixed, onFail } = {}) {
+  let tried = false;
+  v.addEventListener("error", async () => {
+    let url = null;
+    if (!tried && !(opts.local && p.local_video)) {
+      tried = true;
+      try { url = (await api(`/api/video?check=1&sig=${encodeURIComponent(p.sig)}`)).url; } catch { /* sem conserto */ }
+    }
+    if (!v.isConnected) return;
+    if (!url) return onFail && onFail();
+    p.video = url; v.src = url;
+    onFixed && onFixed(url);
+  });
+}
 function hoverPlay(el, p, opts) {
   const wrap = $(".imgwrap", el);
   let v = null, on = false;
@@ -142,6 +157,7 @@ function hoverPlay(el, p, opts) {
     v = document.createElement("video");
     Object.assign(v, { src, muted: true, loop: true, playsInline: true, autoplay: true });
     v.className = "preview";
+    repairVideo(v, p, opts, { onFail: () => { if (v) { v.remove(); v = null; } } });
     v.addEventListener("loadedmetadata", () => noteDuration(p, v.duration), { once: true });
     wrap.insertBefore(v, $(".badges", wrap));
   });
@@ -365,8 +381,16 @@ function openPin(p, opts = {}) {
       const v = document.createElement("video");
       Object.assign(v, { src: vsrc, controls: true, autoplay: true, loop: true, playsInline: true, poster: opts.local ? src : p.thumb });
       v.addEventListener("loadedmetadata", () => noteDuration(p, v.duration), { once: true });
+      const a = $("[data-orig]", m), img = $("img", pic), href = a && a.href, label = a && a.textContent;
+      repairVideo(v, p, opts, {
+        onFixed: url => { if (a) a.href = url; },
+        onFail: () => {
+          if (img) pic.replaceChildren(img);
+          if (a) { a.href = href; a.textContent = label; }
+          toast("Não deu pra tocar esse vídeo.");
+        },
+      });
       pic.replaceChildren(v);
-      const a = $("[data-orig]", m);
       if (a) { a.href = vsrc; a.textContent = "Abrir vídeo"; }
     });
   }

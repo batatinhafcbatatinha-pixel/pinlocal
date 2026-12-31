@@ -40,9 +40,43 @@ def _video_lists(p):
 
 
 def _hls_to_mp4(url):
-    # .../videos/mc/hls/ab/cd/ef/<hash>.m3u8  ->  .../videos/mc/720p/ab/cd/ef/<hash>.mp4
+    # .../videos/iht/hls/ab/cd/ef/<hash>.m3u8  ->  .../videos/iht/expMp4/ab/cd/ef/<hash>_720w.mp4
+    # É um palpite (o mais comum); quando não existe, find_video acha o endereço certo.
     m = re.match(r"(https://[^/]+/videos/[^/]+)/hls/(.+?)(?:_\w+)?\.m3u8", url or "")
-    return f"{m.group(1)}/720p/{m.group(2)}.mp4" if m else None
+    return f"{m.group(1)}/expMp4/{m.group(2)}_720w.mp4" if m else None
+
+
+def _exists(url):
+    try:
+        net.request(url, kind="video", extra_headers={"Range": "bytes=0-0"}, retries=1)
+        return True
+    except net.HTTPError as e:
+        if e.status in (403, 404, 410):      # é assim que o CDN diz "não tem esse arquivo"
+            return False
+        raise
+
+
+def find_video(url):
+    """Endereço que existe mesmo para o vídeo: MP4 de preferência, HLS se for o único. None se sumiu."""
+    if _exists(url):
+        return url
+    m = re.match(r"(https://[^/]+/videos/[^/]+)/(?:720p|expMp4|hls)/(.+?)(?:_\w+)?\.(?:mp4|m3u8)$", url)
+    if not m:
+        return None
+    base, name = m.groups()
+    for u in (f"{base}/expMp4/{name}_720w.mp4", f"{base}/720p/{name}.mp4"):
+        if u != url and _exists(u):
+            return u
+    hls = f"{base}/hls/{name}.m3u8"
+    if hls == url or not _exists(hls):
+        return None
+    # A lista HLS diz em que larguras o vídeo foi gerado; às vezes uma delas também existe em MP4.
+    widths = {int(w) for w in re.findall(r"_(\d+)w\.m3u8", net.get_bytes(hls, kind="video").decode("utf-8", "replace"))}
+    for w in sorted(widths - {720}, reverse=True):
+        u = f"{base}/expMp4/{name}_{w}w.mp4"
+        if _exists(u):
+            return u
+    return hls
 
 
 def video_url(p):

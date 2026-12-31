@@ -1882,20 +1882,24 @@ def decorate(c, pins):
     return pins
 
 
-def resolve_video(sig):
-    """URL do MP4 do pin; se a busca não trouxe, pega do pin completo e guarda."""
+def resolve_video(sig, check=False):
+    """URL do vídeo do pin; se a busca não trouxe, pega do pin completo e guarda.
+    check=True confere se o endereço existe e, se não, procura o certo (o da busca pode ser só um palpite)."""
     with db_lock, db() as c:
         pin = get_pin(c, sig)
     if not pin:
         raise KeyError("pin desconhecido")
-    if pin.get("video") or not pin.get("is_video"):
-        return pin.get("video")
+    old = pin.get("video")
+    if not check and (old or not pin.get("is_video")):
+        return old
     try:
-        url = pinterest.pin_video(pin.get("id"))
+        url = old or pinterest.pin_video(pin.get("id"))
+        if check and url:
+            url = pinterest.find_video(url)
     except Exception as e:
         print(f"[aviso] não achei o vídeo do pin {sig}: {e}", file=sys.stderr)
         return None
-    if url:
+    if url and url != old:
         pin["video"] = url
         with db_lock, db() as c:
             c.execute("UPDATE pins SET data=? WHERE sig=?", (json.dumps(pin, ensure_ascii=False), sig))
@@ -1981,8 +1985,8 @@ def save_pin(sig, cid):
         shutil.copyfile(existing["file"], dest)
     else:
         dest = None
-        vurl = resolve_video(sig) if pin.get("is_video") or pin.get("video") else None
-        if vurl:
+        vurl = resolve_video(sig, check=True) if pin.get("is_video") or pin.get("video") else None
+        if vurl and ".m3u8" not in vurl:      # HLS é uma lista de pedaços, não um arquivo pra guardar
             try:
                 dest = os.path.join(folder, sig + (os.path.splitext(urlparse(vurl).path)[1] or ".mp4"))
                 pinterest.download(vurl, dest)
@@ -2226,7 +2230,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path.startswith("/media/"):
                     return self.file(local_media(path[7:]))
                 if path == "/api/video":
-                    return self.send(200, {"url": resolve_video(qs["sig"])})
+                    return self.send(200, {"url": resolve_video(qs["sig"], check=qs.get("check") == "1")})
                 if path == "/api/feed":
                     q = qs.get("q", "").strip()
                     if q:
