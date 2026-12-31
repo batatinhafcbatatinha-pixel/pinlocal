@@ -9,5 +9,5 @@ set PY=python
 if exist ".venv\Scripts\python.exe" set PY=.venv\Scripts\python.exe
 "%PY%" -c "import qrcode" 2>nul || "%PY%" -m pip install -q --disable-pip-version-check qrcode
 rem --lan: libera o acesso pelo celular no mesmo Wi-Fi e mostra o link/QR code aqui na janela
-"%PY%" server.py --lan
+"%PY%" server.py --lan %*
 pause
