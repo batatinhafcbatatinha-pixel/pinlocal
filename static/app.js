@@ -158,7 +158,7 @@ function hoverPlay(el, p, opts) {
     Object.assign(v, { src, muted: true, loop: true, playsInline: true, autoplay: true });
     v.className = "preview";
     repairVideo(v, p, opts, { onFail: () => { if (v) { v.remove(); v = null; } } });
-    v.addEventListener("loadedmetadata", () => noteDuration(p, v.duration), { once: true });
+    v.addEventListener("loadedmetadata", e => noteDuration(p, e.target.duration), { once: true });
     wrap.insertBefore(v, $(".badges", wrap));
   });
   wrap.addEventListener("mouseleave", () => { on = false; if (v) { v.remove(); v = null; } });
@@ -217,7 +217,11 @@ async function setStatus(p, action) {
 }
 
 async function setAI(p, on) {
-  try { await api("/api/ai", { sig: p.sig, on }); p.ai = on; return true; }
+  try {
+    await api("/api/ai", { sig: p.sig, on }); p.ai = on;
+    if (!on) document.querySelectorAll(`.card[data-sig="${p.sig}"]`).forEach(el => el.voltar && el.voltar());
+    return true;
+  }
   catch (err) { toast(err.message); return false; }
 }
 
@@ -248,9 +252,8 @@ function dismiss(el, p, msg = "Beleza, vou mostrar menos coisas assim.", undo = 
   const box = document.createElement("div");
   box.className = "dismissed"; box.style.minHeight = Math.min(h, 160) + "px";
   box.innerHTML = `${esc(msg)}<br><button>Desfazer</button>`;
-  $("button", box).onclick = async ev => {
-    ev.stopPropagation(); await undo(); box.replaceWith(wrap);
-  };
+  el.voltar = () => { if (box.isConnected) box.replaceWith(wrap); paint(el, p); };   // o botão reflete o estado de agora
+  $("button", box).onclick = async ev => { ev.stopPropagation(); await undo(); el.voltar(); };
   wrap.replaceWith(box);
 }
 

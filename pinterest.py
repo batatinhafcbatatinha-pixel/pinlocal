@@ -47,8 +47,10 @@ def _hls_to_mp4(url):
 
 
 def _exists(url):
+    # Do MP4 basta 1 byte. A lista HLS é pequena e vem comprimida: um pedaço dela não descomprime.
+    part = {} if url.endswith(".m3u8") else {"Range": "bytes=0-0"}
     try:
-        net.request(url, kind="video", extra_headers={"Range": "bytes=0-0"}, retries=1)
+        net.request(url, kind="video", extra_headers=part, retries=1)
         return True
     except net.HTTPError as e:
         if e.status in (403, 404, 410):      # é assim que o CDN diz "não tem esse arquivo"
