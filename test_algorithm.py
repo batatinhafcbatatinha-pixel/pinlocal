@@ -10,6 +10,7 @@ from unittest.mock import patch
 _data = tempfile.TemporaryDirectory(prefix="pinlocal-tests-", ignore_cleanup_errors=True)
 with patch.dict(os.environ, {"PINLOCAL_DATA": _data.name}):
     import server
+import hls
 import visual
 
 np = visual.np
@@ -197,6 +198,65 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(server.resolve_video("vid"), "velho")
             self.assertEqual(server.resolve_video("vid", check=True), "novo")
         self.assertEqual(server.get_pin(c, "vid")["video"], "novo")
+
+
+class VideoForaDoArTests(unittest.TestCase):
+    def setUp(self):
+        self.c = server.db()
+        self.addCleanup(self.c.close)
+        self.c.execute("DELETE FROM pins")
+        self.c.execute("DELETE FROM queries")
+        self.pin = {"sig": "v", "video": "https://x/a.mp4", "is_video": True}
+        self.c.execute("INSERT INTO pins(sig, data) VALUES('v', ?)", (json.dumps(self.pin),))
+        self.c.commit()
+
+    def buscar(self):
+        with patch.object(server.pinterest, "search", return_value=([dict(self.pin)], None)), \
+                patch.object(server.pinterest, "last_guides", return_value=[]):
+            return server.fetch_query("teste")
+
+    def test_video_que_sumiu_nao_entra_no_feed_nem_na_busca(self):
+        with patch.object(server.pinterest, "find_video", return_value=None):
+            server.check_videos()
+        self.assertEqual(self.c.execute("SELECT shown FROM pins").fetchone()[0], 1)
+        self.assertEqual(self.buscar(), [])
+
+    def test_falha_de_rede_nao_esconde(self):
+        with patch.object(server.pinterest, "find_video", side_effect=TimeoutError):
+            server.check_videos()
+        self.assertEqual(self.c.execute("SELECT shown FROM pins").fetchone()[0], 0)
+        self.assertEqual(len(self.buscar()), 1)
+
+    def test_endereco_conferido_sobrevive_a_uma_busca_nova(self):
+        with patch.object(server.pinterest, "find_video", return_value="https://x/certo.mp4") as f:
+            server.check_videos()
+            server.check_videos()
+        self.assertEqual(f.call_count, 1)
+        self.assertEqual(self.buscar()[0]["video"], "https://x/certo.mp4")
+
+
+class HlsTests(unittest.TestCase):
+    @staticmethod
+    def cmaf(trilha, n):
+        b = hls._box
+        num = trilha.to_bytes(4, "big")
+        trak = b(b"trak", b(b"tkhd", bytes(12) + num + bytes(68)))
+        moov = b(b"moov", b(b"mvhd", bytes(100)) + trak + b(b"mvex", b(b"trex", bytes(4) + num + bytes(16))))
+        frags = b"".join(b(b"moof", b(b"mfhd", bytes(8)) + b(b"traf", num)) + b(b"mdat", b"%d-%d" % (trilha, i))
+                         for i in range(n))
+        return b(b"ftyp", b"iso6") + moov + b(b"sidx", bytes(24)) + frags
+
+    def test_junta_imagem_e_som_intercalados(self):
+        caixas = hls._boxes(hls.juntar(self.cmaf(1, 3), self.cmaf(2, 2)))
+        self.assertEqual([b[8:] for t, b in caixas if t == b"mdat"], [b"1-0", b"2-0", b"1-1", b"2-1", b"1-2"])
+        self.assertEqual([int.from_bytes(b[20:24], "big") for t, b in caixas if t == b"moof"], [1, 2, 3, 4, 5])
+        moov = hls._filhos(caixas, b"moov")
+        self.assertEqual([t for t, _ in moov], [b"mvhd", b"trak", b"trak", b"mvex"])
+        self.assertEqual(len(hls._filhos(moov, b"mvex")), 2)
+
+    def test_arquivo_cortado_da_erro(self):
+        with self.assertRaises(ValueError):
+            hls.juntar(self.cmaf(1, 2)[:-3])
 
 
 class VelocidadeTests(unittest.TestCase):

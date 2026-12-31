@@ -126,24 +126,31 @@ function card(p, opts) {
 const isVideo = p => !!(p.video || p.is_video || p.local_video);
 async function videoSrc(p, opts = {}) {
   if (opts.local && p.local_video) return `/media/${p.sig}`;
-  if (p.video) return p.video;
+  if (p.video) return playable(p);
   if (!p.is_video) return null;
   try { p.video = (await api(`/api/video?sig=${encodeURIComponent(p.sig)}`)).url; } catch { p.video = null; }
-  return p.video;
+  return playable(p);
 }
+// Vídeo que só existe em HLS: o servidor junta imagem e som num MP4.
+const playable = p => /\.m3u8/.test(p.video || "") ? `/hls/${p.sig}.mp4` : p.video;
 // O endereço do vídeo pode não existir no Pinterest: na 1ª falha o servidor procura o certo; na 2ª, desiste.
 function repairVideo(v, p, opts, { onFixed, onFail } = {}) {
   let tried = false;
   v.addEventListener("error", async () => {
-    let url = null;
+    let url = null, off = false;
     if (!tried && !(opts.local && p.local_video)) {
       tried = true;
-      try { url = (await api(`/api/video?check=1&sig=${encodeURIComponent(p.sig)}`)).url; } catch { /* sem conserto */ }
+      try { ({ url, off } = await api(`/api/video?check=1&sig=${encodeURIComponent(p.sig)}`)); } catch { /* sem conserto */ }
+    }
+    if (off && !opts.local) {      // não existe mais no Pinterest: tira da tela
+      document.querySelectorAll(`.card[data-sig="${p.sig}"]`).forEach(el => el.remove());
+      if (v.closest("#modal")) { closeModal(); toast("Esse vídeo saiu do ar; tirei do feed."); }
+      return;
     }
     if (!v.isConnected) return;
     if (!url) return onFail && onFail();
-    p.video = url; v.src = url;
-    onFixed && onFixed(url);
+    p.video = url; v.src = playable(p);
+    onFixed && onFixed(playable(p));
   });
 }
 function hoverPlay(el, p, opts) {

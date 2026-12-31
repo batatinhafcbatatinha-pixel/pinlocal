@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, unquote
 
+import hls
 import ia
 import net
 import pinterest
@@ -1048,13 +1049,16 @@ def _fetch_query(query):
             old = c.execute("SELECT data FROM pins WHERE sig=?", (p["sig"],)).fetchone()
             if old:
                 prev = json.loads(old["data"])
-                if prev.get("video") and not p.get("video"):
+                if prev.get("video") and (not p.get("video") or prev.get("video_ok")):
                     p["video"] = prev["video"]          # não perde um vídeo já resolvido
+                for k in ("video_ok", "video_off"):
+                    if prev.get(k):
+                        p[k] = True
                 c.execute("UPDATE pins SET data=? WHERE sig=?", (json.dumps(p, ensure_ascii=False), p["sig"]))
             else:
                 c.execute("INSERT INTO pins(sig,data,query,added) VALUES(?,?,?,?)",
                           (p["sig"], json.dumps(p, ensure_ascii=False), query, now))
-    return pins
+    return [p for p in pins if not p.get("video_off")]
 
 
 def unseen_count(c):
@@ -1261,6 +1265,7 @@ def background_worker():
                         while embed_pending(limit=16):
                             pass
                         fill_pool(90, max_queries=1)
+                    check_videos()
                     while embed_pending(limit=16):
                         pass
         except Exception:
@@ -1967,11 +1972,59 @@ def resolve_video(sig, check=False):
     except Exception as e:
         print(f"[aviso] não achei o vídeo do pin {sig}: {e}", file=sys.stderr)
         return None
-    if url and url != old:
+    if url:
         pin["video"] = url
+        pin.pop("video_off", None)
+        if check:
+            pin["video_ok"] = True      # endereço conferido: não precisa procurar de novo
+    elif check:
+        pin["video_off"] = True         # o Pinterest respondeu que não existe em formato nenhum: não mostra mais
+    if url != old or check:
         with db_lock, db() as c:
-            c.execute("UPDATE pins SET data=? WHERE sig=?", (json.dumps(pin, ensure_ascii=False), sig))
+            c.execute("UPDATE pins SET data=?, shown=MAX(shown, ?) WHERE sig=?",
+                      (json.dumps(pin, ensure_ascii=False), int(bool(pin.get("video_off"))), sig))
     return url
+
+
+def check_videos(limit=40):
+    """Em segundo plano: confere os vídeos que ainda vão entrar no feed. O que não existe mais nem aparece."""
+    with db_lock, db() as c:
+        sigs = [r["sig"] for r in c.execute(
+            "SELECT sig FROM pins WHERE shown=0 AND status='' AND data LIKE '%\"video\": \"http%' "
+            "AND data NOT LIKE '%\"video_ok\"%' AND data NOT LIKE '%\"video_off\"%' ORDER BY added DESC LIMIT ?", (limit,))]
+    for sig in sigs:
+        if net.paused():
+            break
+        resolve_video(sig, check=True)
+
+
+HLS_DIR = os.path.join(DATA, "videos-montados")   # vídeos HLS já convertidos; guarda só os últimos
+HLS_KEEP = 20
+_hls_lock = threading.Lock()
+
+
+def hls_file(sig):
+    """MP4 montado de um vídeo que o Pinterest só tem em HLS (None se o pin não for um desses)."""
+    with db_lock, db() as c:
+        pin = get_pin(c, sig)
+    url = (pin or {}).get("video") or ""
+    if ".m3u8" not in url:
+        return None
+    dest = os.path.join(HLS_DIR, sig + ".mp4")
+    with _hls_lock:
+        if not os.path.exists(dest):
+            data = hls.baixar(url, lambda u: net.get_bytes(u, kind="video"))
+            os.makedirs(HLS_DIR, exist_ok=True)
+            with open(dest + ".part", "wb") as f:
+                f.write(data)
+            os.replace(dest + ".part", dest)
+            files = sorted((e for e in os.scandir(HLS_DIR) if e.name.endswith(".mp4")), key=lambda e: e.stat().st_mtime)
+            for e in files[:-HLS_KEEP]:
+                try:
+                    os.remove(e.path)
+                except OSError:
+                    pass            # está tocando agora
+    return dest
 
 
 def get_pin(c, sig):
@@ -2054,10 +2107,14 @@ def save_pin(sig, cid):
     else:
         dest = None
         vurl = resolve_video(sig, check=True) if pin.get("is_video") or pin.get("video") else None
-        if vurl and ".m3u8" not in vurl:      # HLS é uma lista de pedaços, não um arquivo pra guardar
+        if vurl:
             try:
-                dest = os.path.join(folder, sig + (os.path.splitext(urlparse(vurl).path)[1] or ".mp4"))
-                pinterest.download(vurl, dest)
+                if ".m3u8" in vurl:
+                    dest = os.path.join(folder, sig + ".mp4")
+                    shutil.copyfile(hls_file(sig), dest)
+                else:
+                    dest = os.path.join(folder, sig + (os.path.splitext(urlparse(vurl).path)[1] or ".mp4"))
+                    pinterest.download(vurl, dest)
                 poster = os.path.join(POSTER_DIR, sig + ".jpg")
                 if not os.path.exists(poster):
                     try:
@@ -2297,8 +2354,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.file(local_image(path[5:]))
                 if path.startswith("/media/"):
                     return self.file(local_media(path[7:]))
+                if path.startswith("/hls/"):
+                    return self.file(hls_file(os.path.basename(path)[:-4]))
                 if path == "/api/video":
-                    return self.send(200, {"url": resolve_video(qs["sig"], check=qs.get("check") == "1")})
+                    url = resolve_video(qs["sig"], check=qs.get("check") == "1")
+                    with db_lock, db() as c:
+                        off = bool((get_pin(c, qs["sig"]) or {}).get("video_off"))
+                    return self.send(200, {"url": url, "off": off})
                 if path == "/api/feed":
                     q = qs.get("q", "").strip()
                     if q:
