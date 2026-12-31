@@ -147,6 +147,22 @@ class GostoTests(unittest.TestCase):
         np.testing.assert_array_equal(visual.ajustar_gosto(None, self.grupo(2, 1), nota), nota)
 
 
+class DiversidadeTests(unittest.TestCase):
+    def test_reordena_com_linhas_do_banco_e_afasta_fotos_iguais(self):
+        c = server.db()
+        self.addCleanup(c.close)
+        c.execute("DELETE FROM pins")
+        x = np.eye(2, visual.DIM, dtype=np.float32)
+        for sig, v in (("a", x[0]), ("copia", x[0]), ("outra", x[1]), ("sem_emb", None)):
+            c.execute("INSERT INTO pins (sig, data, emb) VALUES (?, '{}', ?)",
+                      (sig, None if v is None else visual.to_blob(v)))
+        pins = [{"sig": s} for s in ("a", "copia", "outra", "sem_emb", "fora_do_banco")]
+        info = server._rows_for(c, pins)   # linhas de verdade (sqlite3.Row), como nas rotas
+        with patch.object(visual, "ENABLED", True):
+            out = server._mmr_reorder_pins(pins, [1.0, 0.95, 0.9, 0.1, 0.05], info)
+        self.assertEqual([p["sig"] for p in out], ["a", "outra", "copia", "sem_emb", "fora_do_banco"])
+
+
 class FiltroIATests(unittest.TestCase):
     """Só a regra: as redes são trocadas por notas prontas."""
     def setUp(self):
