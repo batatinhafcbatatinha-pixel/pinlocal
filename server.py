@@ -4,9 +4,12 @@ Rodar:  python server.py   (abre http://127.0.0.1:8765)
 Só usa a biblioteca padrão do Python, então não precisa instalar nada.
 """
 import contextlib
+import functools
+import itertools
 import json
 import math
 import os
+import queue
 import random
 import re
 import shutil
@@ -115,16 +118,16 @@ OPEN_MIN, OPEN_LONG = 3.0, 12.0
 WORD_FACTOR = 0.35
 
 
+@functools.lru_cache(maxsize=4000)
+def _words(texts):
+    return tuple(dict.fromkeys(w for t in texts for w in re.findall(r"[a-zà-ÿ]{3,}", t.lower()) if w not in STOP))
+
+
 def features(pin):
     phrases = set(pin.get("annotations") or [])
-    words = set()
     bname = (pin.get("board") or {}).get("name") or ""
-    text = [pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:300], bname]
-    for t in list(phrases) + text:
-        for w in re.findall(r"[a-zà-ÿ]{3,}", t.lower()):
-            if w not in STOP:
-                words.add(w)
-    return phrases, words
+    text = (pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:300], bname)
+    return phrases, set(_words((*phrases, *text)))
 
 
 HALF_LIFE_DAYS = 90     # curtida/salvo de 90 dias atrás vale metade...
@@ -863,10 +866,15 @@ AI_TEXT = re.compile(
     r"|\b(arte|imagem|foto|modelo|influencer|garota|mulher) (de|com|por|feita com|gerada por) (ia|ai)\b"
     r"|\bai (art|artwork|influencer|model|girl)\b|\b(arte|garota|mulher|modelo|influencer) (ia|ai)\b|\bnano banana\b)", re.I)
 
-def ai_text(pin):
-    m = AI_TEXT.search(" | ".join([pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:500]]
-                                  + list(pin.get("annotations") or [])))
+@functools.lru_cache(maxsize=4000)
+def _ai_match(text):
+    m = AI_TEXT.search(text)
     return m.group(0) if m else None
+
+
+def ai_text(pin):
+    return _ai_match(" | ".join([pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:500]]
+                                + list(pin.get("annotations") or [])))
 
 
 def ai_check(c, items):
@@ -961,6 +969,14 @@ DUP_HAMMING = 6        # bits diferentes no hash perceptual (de 64) pra consider
 DUP_COS = 0.955        # similaridade visual (CLIP) a partir da qual é a mesma foto/vídeo
 
 
+@functools.lru_cache(maxsize=20000)
+def _media_key(url):
+    pu = urlparse(url)
+    if pu.hostname == "v.redd.it":   # todo vídeo do Reddit se chama CMAF_720.mp4: o id é a pasta
+        return "v.redd.it" + os.path.dirname(pu.path)
+    return os.path.basename(pu.path)   # mesmo arquivo em outra resolução
+
+
 class Dedup:
     """Reconhece pins que você já salvou, ou cópias deles (outra resolução, recompressão, repost),
     e também repetições dentro do mesmo lote."""
@@ -973,15 +989,7 @@ class Dedup:
 
     @staticmethod
     def _keys(pin):
-        out = set()
-        for u in (pin.get("video"), pin.get("image")):
-            if u:
-                pu = urlparse(u)
-                if pu.hostname == "v.redd.it":   # todo vídeo do Reddit se chama CMAF_720.mp4: o id é a pasta
-                    out.add("v.redd.it" + os.path.dirname(pu.path))
-                else:
-                    out.add(os.path.basename(pu.path))   # mesmo arquivo em outra resolução
-        return out
+        return {_media_key(u) for u in (pin.get("video"), pin.get("image")) if u}
 
     def add(self, sig, pin, phash, emb):
         self.sigs.add(sig)
@@ -1008,8 +1016,19 @@ class Dedup:
 
 # ------------------------------------------------------------- ranking
 
+_query_locks, _query_locks_lock = {}, threading.Lock()
+
+
 def fetch_query(query):
-    """Busca a próxima página de uma query e guarda os pins novos + guias relacionados. Retorna os pins."""
+    """Busca a próxima página de uma query e guarda os pins novos + guias relacionados. Retorna os pins.
+    Só espera se a MESMA query já estiver sendo buscada; o ritmo dos pedidos quem controla é o net.py."""
+    with _query_locks_lock:
+        lock = _query_locks.setdefault(query, threading.Lock())
+    with lock:
+        return _fetch_query(query)
+
+
+def _fetch_query(query):
     with db_lock, db() as c:
         row = c.execute("SELECT bookmark, exhausted FROM queries WHERE query=?", (query,)).fetchone()
     if row and row["exhausted"]:
@@ -1086,7 +1105,7 @@ def _fetch_safe(q):
 
 # ----------------------------------------------------- aprendizado visual
 
-emb_lock = threading.Lock()
+emb_lock = visual.Vez()     # uma análise por vez; a da tela passa na frente da de fundo
 wake = threading.Event()
 _pool = ThreadPoolExecutor(4)
 
@@ -1107,10 +1126,14 @@ def _load_image(r, bg=False):
         return None
 
 
-def _process(rows):
-    """Calcula hash perceptual (+ vetor visual, se o modelo estiver instalado) das linhas dadas."""
+def _load_images(rows):
     bg = net.is_bg()      # as threads do pool não herdam a prioridade; passa adiante
-    imgs = list(_pool.map(lambda r: _load_image(r, bg), rows))
+    return [_pool.submit(_load_image, r, bg) for r in rows]
+
+
+def _process(rows, loading=None):
+    """Calcula hash perceptual (+ vetor visual, se o modelo estiver instalado) das linhas dadas."""
+    imgs = [f.result() for f in loading or _load_images(rows)]
     later = {r["sig"] for r, im in zip(rows, imgs) if im is RETRY}
     ok = [(r, im) for r, im in zip(rows, imgs) if im is not None and im is not RETRY]
     hashes = {}
@@ -1147,15 +1170,15 @@ def embed_pending(limit=32, budget=None):
     """Calcula hash/vetor visual dos pins que ainda não têm. Prioridade: os que você marcou/salvou."""
     if not visual.HAVE_PIL:
         return 0
-    start, done = time.time(), 0
-    with emb_lock:
-        while done < limit and (budget is None or time.time() - start < budget):
+    start, done, bg = time.time(), 0, net.is_bg()
+    while done < limit and (budget is None or time.time() - start < budget):
+        with emb_lock(urgente=not bg):       # um lote por vez, pra tela não esperar a fila toda
             with db_lock, db() as c:
                 rows = c.execute(
                     "SELECT sig, data, status, emb, phash, EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig) AS saved "
                     f"FROM pins WHERE {_missing()} AND (shown=0 OR status!='' OR "
                     "EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)) "
-                    "ORDER BY (status!='' OR saved) DESC, added DESC LIMIT 8").fetchall()
+                    f"ORDER BY (status!='' OR saved) DESC, added DESC LIMIT {4 if bg else 8}").fetchall()
             if not rows:
                 break
             if not _process(rows):
@@ -1164,22 +1187,61 @@ def embed_pending(limit=32, budget=None):
     return done
 
 
-def embed_sigs(sigs, budget=6.0):
-    """Hash/vetor de pins específicos (resultados de busca), com limite de tempo."""
+EMB_MIN = 16     # uma busca só responde depois de analisar isso (ou tudo, se vier menos)
+EMB_LOTE = 4
+
+
+def _missing_rows(sigs):
+    """Linhas de `sigs` que ainda não têm hash/vetor, na ordem dada."""
+    sigs = list(dict.fromkeys(sigs))
+    with db_lock, db() as c:
+        rows = {r["sig"]: r for r in c.execute(f"SELECT sig, data, emb, phash FROM pins WHERE {_missing()} AND sig IN "
+                                               f"({','.join('?' * len(sigs))})", sigs)}
+    return [rows[s] for s in sigs if s in rows]
+
+
+def embed_sigs(sigs, limit, stop=None):
+    """Hash/vetor de até `limit` pins específicos (resultados de busca). Retorna quantos analisou.
+    Enquanto um lote passa pelo modelo, as imagens do próximo já vão baixando."""
     if not visual.HAVE_PIL or not sigs:
-        return
-    start = time.time()
-    sigs = list(sigs)
-    with emb_lock:
-        for i in range(0, len(sigs), 16):
-            if time.time() - start > budget:
-                break
-            chunk = sigs[i:i + 16]
-            with db_lock, db() as c:
-                rows = c.execute(f"SELECT sig, data, emb, phash FROM pins WHERE {_missing()} AND sig IN "
-                                 f"({','.join('?' * len(chunk))})", chunk).fetchall()
-            if rows:
-                _process(rows)
+        return 0
+    done, ahead = 0, None
+    rows = _missing_rows(sigs)[:max(0, limit)]
+    while done < len(rows) and not (stop and stop.is_set()):
+        chunk, after = rows[done:done + EMB_LOTE], rows[done + EMB_LOTE:done + 2 * EMB_LOTE]
+        loading, ahead = ahead or _load_images(chunk), _load_images(after)
+        with emb_lock(urgente=not net.is_bg()):
+            _process(chunk, loading)
+        done += len(chunk)
+    for f in ahead or ():
+        f.cancel()
+    return done
+
+
+class _EmbedAhead:
+    """Vai analisando os pins de cada busca enquanto a próxima ainda espera a vez no Pinterest."""
+
+    def __init__(self):
+        self.done, self.stop, self.todo = 0, threading.Event(), queue.Queue()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while (sigs := self.todo.get()) is not None:
+            try:
+                self.done += embed_sigs(sigs, len(sigs), self.stop)
+            except Exception:
+                traceback.print_exc()
+
+    def add(self, pins):
+        self.todo.put([p["sig"] for p in pins])
+
+    def finish(self, sigs):
+        """As buscas acabaram: completa o mínimo com o que falta de `sigs`."""
+        self.stop.set()
+        self.todo.put(None)
+        self.thread.join()
+        embed_sigs(sigs, EMB_MIN - self.done)
 
 
 def background_worker():
@@ -1407,10 +1469,10 @@ class _FeedPicker:
         """Escolhe até k índices de cand_list balanceando nota com novidade visual e de origem."""
         picked = []
         while len(picked) < k:
-            avail = [i for i in cand_list if self.can_take(i, relax=relax)]
-            if not avail:
+            # Só os 40 primeiros disputam: para de conferir repetidos assim que os encontra.
+            window = list(itertools.islice((i for i in cand_list if self.can_take(i, relax=relax)), 40))
+            if not window:
                 break
-            window = avail[:40]
             bmat = visual.np.stack(self.vecs) if (self.vecs and visual.ENABLED) else None
             rmat = visual.np.stack(self.vecs[-6:]) if (self.vecs and visual.ENABLED) else None
             best_i, best_sc = None, -1e9
@@ -1719,32 +1781,33 @@ def collection_feed(cid, page=0):
             c.executemany("DELETE FROM queries WHERE query=? AND exhausted=1",
                           [(q,) for q in qs + boards[:2] + ([rq] if rq else [])])
     got, tried = [], 0
-    with fetch_lock:
-        for k in range(len(qs)):
-            if tried >= COL_QUERIES:
-                break
-            q = qs[(page * COL_QUERIES + k) % len(qs)]
-            try:
-                res = fetch_query(q)
-            except net.Blocked:
-                break
-            except Exception as e:
-                print(f"[aviso] busca '{q}' falhou: {e}", file=sys.stderr)
-                continue
-            if res:
-                tried += 1
-                got += res
-        if boards and page < len(boards):
-            try:
-                got += fetch_query(boards[page])[:15]
-            except Exception:
-                pass
-        if rq:      # + posts dos subreddits com o nome da coleção (no máx. o tanto que veio do Pinterest)
-            try:
-                got += fetch_query(rq)[:max(20, len(got))]
-            except Exception as e:
-                print(f"[aviso] Reddit '{rq}' falhou: {e}", file=sys.stderr)
-    embed_sigs([p["sig"] for p in got])
+    ahead = _EmbedAhead()
+    for k in range(len(qs)):
+        if tried >= COL_QUERIES:
+            break
+        q = qs[(page * COL_QUERIES + k) % len(qs)]
+        try:
+            res = fetch_query(q)
+        except net.Blocked:
+            break
+        except Exception as e:
+            print(f"[aviso] busca '{q}' falhou: {e}", file=sys.stderr)
+            continue
+        if res:
+            tried += 1
+            got += res
+            ahead.add(res)
+    if boards and page < len(boards):
+        try:
+            got += fetch_query(boards[page])[:15]
+        except Exception:
+            pass
+    if rq:      # + posts dos subreddits com o nome da coleção (no máx. o tanto que veio do Pinterest)
+        try:
+            got += fetch_query(rq)[:max(20, len(got))]
+        except Exception as e:
+            print(f"[aviso] Reddit '{rq}' falhou: {e}", file=sys.stderr)
+    ahead.finish([p["sig"] for p in got])
     qset = set(qs)
     with db_lock, db() as c:
         dedup, info = Dedup(c), _rows_for(c, got)
@@ -1809,7 +1872,8 @@ def search_feed(query, page=0):
             for cq, _ in combos:
                 c.execute("DELETE FROM queries WHERE query=? AND exhausted=1", (cq,))
     personal, pweight = [], {}
-    with fetch_lock:
+    ahead = _EmbedAhead()
+    try:
         for cq, w in combos:
             try:
                 got = fetch_query(cq)
@@ -1821,7 +1885,11 @@ def search_feed(query, page=0):
             for p in got:
                 pweight.setdefault(p["sig"], (cq, w))
             personal += got
+            ahead.add(got)
         base = fetch_query(query)
+    except BaseException:
+        ahead.finish([])
+        raise
     # O resultado combinado tem que ser mesmo sobre o que você buscou; senão vai pro bloco normal.
     def about(p):
         _, words = features(p)
@@ -1829,7 +1897,7 @@ def search_feed(query, page=0):
     rest = [p for p in personal if not about(p)]
     personal = [p for p in personal if about(p)]
     base = base + rest
-    embed_sigs([p["sig"] for p in personal + base])
+    ahead.finish([p["sig"] for p in personal + base])
     with db_lock, db() as c:
         weights = load_weights(c)
         dedup = Dedup(c)

@@ -127,6 +127,7 @@ class Limiter:
         self.key, self.pol = key, pol
         self.cond = threading.Condition()
         self.next_at = 0.0
+        self.bg_at = 0.0                     # o descanso extra do trabalho de fundo só vale pra ele mesmo
         self.cur = pol.interval              # intervalo atual (adaptativo)
         self.active = 0
         self.fg_waiting = 0
@@ -157,7 +158,7 @@ class Limiter:
                     if q > 0:
                         raise Blocked(f"Limite de pedidos ao {_site(self.key)[2:]} atingido por agora "
                                       "(proteção contra bloqueio).", q)
-                    gap = self.next_at - now
+                    gap = (max(self.next_at, self.bg_at) if bg else self.next_at) - now
                     busy = self.active >= self.pol.concurrency
                     yield_to_fg = bg and self.fg_waiting > 0
                     if gap <= 0 and not busy and not yield_to_fg:
@@ -167,11 +168,12 @@ class Limiter:
                     self.cond.wait(timeout=min(max(gap, 0.05), 1.0) if gap > 0 else 0.5)
                 self.active += 1
                 step = self.cur + random.uniform(0, self.pol.jitter)
+                self.next_at = time.time() + step
                 if bg:
                     step *= 1.5                                   # fundo vai mais devagar
                     if random.random() < self.pol.human_pause:    # de vez em quando uma pausa "humana"
                         step += random.uniform(3, 9)
-                self.next_at = time.time() + step
+                    self.bg_at = time.time() + step
                 self.hour.append(time.time())
                 self.day.append(time.time())
             finally:
@@ -192,7 +194,7 @@ class Limiter:
         """A pausa do disjuntor já deu o descanso: volta num ritmo cauteloso (2x o normal), sem fila acumulada."""
         with self.cond:
             self.cur = min(self.pol.max_interval, self.pol.interval * 2)
-            self.next_at = 0.0
+            self.next_at = self.bg_at = 0.0
             self.cond.notify_all()
 
     def slow_down(self, retry_after=None):

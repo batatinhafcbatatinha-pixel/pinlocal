@@ -84,7 +84,7 @@ def analisar(img):
 
 def _rodar(nome, x):
     s = _sessao(nome)      # abrir a rede demora: fica fora da vez, pra não segurar o feed
-    with visual.VEZ:
+    with visual.VEZ():
         return float(s.run(["logits"], {"pixel_values": x})[0].ravel()[0])
 
 

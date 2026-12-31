@@ -103,3 +103,26 @@ The last two were timed while other tests ran, so their times are upper bounds.
 
 **AI filter.** The int8 files take about 1.3 s + 2.4 s per image, against 2.8 s + 4.2 s for the originals (these
 with 2 threads). CLIP and the filter now take turns on the CPU instead of running at the same time.
+
+## 2026-12-31 — feed and search waits
+
+Same machine, busy with other jobs (CPU near 100%), so absolute times are high. Results and order do not change.
+
+**Building the feed** (`build_feed(30)`, about 940 candidates, network and embedding stubbed, same seed and frozen
+clock). Old and new code returned the same 30 pins in the same order. CPU time, 2 runs in one process:
+
+| | Before | After |
+|---|---|---|
+| First feed | 6.92 s | 2.98 s |
+| Next feed | 6.14 s | 1.34 s |
+
+`mmr_pick` checked every candidate for duplicates on each pick but only used the first 40; it now stops at 40.
+Words, AI text matches and media keys are cached. The feed holds `db_lock`, so likes and saves wait less too.
+
+**Search** (4 queries, recorded answers with a fixed 3 s wait each, real thumbnails, old and new alternated, 6 pairs):
+mean 25.8 s before, 20.3 s after; the new code was faster in all 6. 12 s of both is the fixed wait.
+Images are embedded while the next query waits, and a search still embeds at least 16 before answering.
+On-screen work now goes ahead of background work (embedding, AI filter, and the background's extra pauses).
+The normal interval between requests to Pinterest is unchanged.
+
+Not changed: 2 instead of 3 threads for CLIP was not faster (2 runs each).

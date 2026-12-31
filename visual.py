@@ -4,6 +4,7 @@ Cada imagem vira um vetor de 512 números que representa o visual dela (estilo, 
 composição, assunto). Imagens parecidas ficam com vetores parecidos.
 Se as dependências ou o modelo não estiverem instalados, o app funciona só com as tags.
 """
+import contextlib
 import importlib.util
 import io
 import os
@@ -35,7 +36,32 @@ except Exception as e:  # noqa: BLE001
 
 _sess = None
 _sess_lock = threading.Lock()
-VEZ = threading.Lock()   # uma rede por vez no processador (CLIP e filtro de IA): juntas, as duas ficam bem mais lentas
+
+
+class Vez:
+    """Trava com prioridade: enquanto alguém urgente (a tela) espera, o trabalho de fundo não pega a vez."""
+
+    def __init__(self):
+        self._cond, self._ocupada, self._urgentes = threading.Condition(), False, 0
+
+    @contextlib.contextmanager
+    def __call__(self, urgente=False):
+        with self._cond:
+            self._urgentes += urgente
+            try:
+                self._cond.wait_for(lambda: not self._ocupada and (urgente or not self._urgentes))
+                self._ocupada = True
+            finally:
+                self._urgentes -= urgente
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._ocupada = False
+                self._cond.notify_all()
+
+
+VEZ = Vez()   # uma rede por vez no processador (CLIP e filtro de IA): juntas, as duas ficam bem mais lentas
 _idle_timer = None
 IDLE_RELEASE = 600   # seconds without embedding before the model (~100 MB of RAM) is released
 DIM = 512
@@ -92,7 +118,7 @@ def fetch_image(url):
 def embed(images):
     """Lista de PIL.Image -> matriz (n, 512) normalizada (float32)."""
     x = np.stack([_prep(i) for i in images])
-    with VEZ:
+    with VEZ(urgente=not net.is_bg()):
         e = _session().run(None, {"pixel_values": x})[0].astype(np.float32)
     return e / np.linalg.norm(e, axis=1, keepdims=True)
 

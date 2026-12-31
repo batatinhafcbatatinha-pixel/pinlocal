@@ -2,6 +2,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -196,6 +197,61 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(server.resolve_video("vid"), "velho")
             self.assertEqual(server.resolve_video("vid", check=True), "novo")
         self.assertEqual(server.get_pin(c, "vid")["video"], "novo")
+
+
+class VelocidadeTests(unittest.TestCase):
+    def test_urgente_passa_na_frente_do_trabalho_de_fundo(self):
+        vez, ordem, ts = visual.Vez(), [], []
+
+        def pega(nome, urgente):
+            with vez(urgente=urgente):
+                ordem.append(nome)
+        with vez():
+            for nome, urgente in (("fundo", False), ("tela", True)):
+                t = threading.Thread(target=pega, args=(nome, urgente), daemon=True)
+                t.start()
+                ts.append(t)
+                time.sleep(0.05)
+        for t in ts:
+            t.join(5)
+        self.assertEqual(ordem, ["tela", "fundo"])
+
+    def test_descanso_do_fundo_nao_segura_a_tela(self):
+        net = server.net
+        lim = net.Limiter("cdn", net.Policy(interval=0.1, jitter=0, concurrency=1, per_hour=99, per_day=99,
+                                            connect=1, read=1, human_pause=1.0))
+        with net.background():
+            lim.acquire(time.time() + 5)
+        lim.release()
+        t = time.time()
+        lim.acquire(t + 5)
+        self.assertLess(time.time() - t, 1)       # a pausa "humana" do fundo é de 3 a 9 s
+        self.assertGreater(lim.bg_at, time.time() + 1)
+        self.assertGreater(lim.next_at, t)        # o intervalo normal entre pedidos continua valendo
+
+    def test_busca_sempre_analisa_o_minimo_e_nao_repete(self):
+        c = server.db()
+        self.addCleanup(c.close)
+        c.execute("DELETE FROM pins")
+        c.executemany("INSERT INTO pins(sig, data) VALUES(?, '{}')", [(f"e{i}",) for i in range(40)])
+        c.commit()
+        sigs, feitos = [f"e{i}" for i in range(40)], []
+
+        def processa(rows, loading=None):
+            feitos.extend(r["sig"] for r in rows)
+            with server.db() as d:
+                d.executemany("UPDATE pins SET phash='x', emb=x'00' WHERE sig=?", [(r["sig"],) for r in rows])
+        with patch.object(server, "_process", processa), patch.object(server, "_load_images", return_value=[]):
+            server._EmbedAhead().finish(sigs)                    # nada adiantado: completa o mínimo, na ordem
+            self.assertEqual(feitos, sigs[:server.EMB_MIN])
+            ahead = server._EmbedAhead()
+            ahead.add([{"sig": s} for s in sigs])
+            for _ in range(100):
+                if len(feitos) == len(sigs):
+                    break
+                time.sleep(0.02)
+            ahead.finish(sigs)
+        self.assertEqual(feitos, sigs)
 
 
 class FiltroIATests(unittest.TestCase):
