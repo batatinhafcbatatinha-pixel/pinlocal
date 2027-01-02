@@ -1634,7 +1634,8 @@ def _mmr_reorder_pins(pins, scores, info, penalty=0.35, thresh=0.80):
         best_i, best_sc = window[0], -1e9
         for i in window:
             sc = scores[i]
-            e = (info.get(pins[i]["sig"]) or {}).get("emb")
+            row = info.get(pins[i]["sig"])
+            e = row["emb"] if row else None
             if bmat is not None and e:
                 sim = float((bmat @ visual.from_blob(e)).max())
                 sc -= penalty * max(0.0, sim - thresh)
@@ -1642,7 +1643,8 @@ def _mmr_reorder_pins(pins, scores, info, penalty=0.35, thresh=0.80):
                 best_sc, best_i = sc, i
         picked.append(best_i)
         avail.remove(best_i)
-        e = (info.get(pins[best_i]["sig"]) or {}).get("emb")
+        row = info.get(pins[best_i]["sig"])
+        e = row["emb"] if row else None
         if e:
             picked_vecs.append(visual.from_blob(e))
     return [pins[i] for i in picked]
