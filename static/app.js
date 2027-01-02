@@ -2,6 +2,14 @@
 const $ = (s, el = document) => el.querySelector(s);
 const app = $("#app");
 const isLocal = () => ["127.0.0.1", "localhost"].includes(location.hostname);
+// Ícones de traço, no lugar de emoji: mesma espessura em todos.
+const ICON = {
+  up: '<path d="M7 10v11M7 10l4-8a3 3 0 0 1 3 3v4h5.5a2 2 0 0 1 2 2.3l-1.4 8A2 2 0 0 1 18 21H7m0-11H4v11h3"/>',
+  down: '<path d="M17 14V3m0 11-4 8a3 3 0 0 1-3-3v-4H4.5a2 2 0 0 1-2-2.3l1.4-8A2 2 0 0 1 6 3h11m0 11h3V3h-3"/>',
+  ai: '<path d="M3 3l18 18M10.6 5.1A9.8 9.8 0 0 1 12 5c5 0 9 4.5 10 7a13 13 0 0 1-3 4.3M6.6 6.6C4.4 8 2.8 10.2 2 12c1 2.5 5 7 10 7a9.6 9.6 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+};
+const icon = (name, cls = "ic") => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 async function api(path, body) {
@@ -108,9 +116,9 @@ function card(p, opts) {
           ? `<button class="primary" data-act="save" title="Salvar em outra coleção">Salvar em…</button><button data-act="remove">Remover</button>`
           : `<button class="primary" data-act="save">Salvar</button>`}</div>
         <div class="row bottom">
-          <button data-act="like" title="Mostrar mais disso">👍<span class="lbl"> Mais</span></button>
-          <button data-act="dislike" title="Mostrar menos disso">👎<span class="lbl"> Menos</span></button>
-          ${opts.local ? "" : `<button data-act="ai" title="É conteúdo de IA: esconde">🤖<span class="lbl"> É IA</span></button>`}
+          <button data-act="like" title="Mostrar mais disso" aria-label="Mais disso">${icon("up")}<span class="lbl">Mais</span></button>
+          <button data-act="dislike" title="Mostrar menos disso" aria-label="Menos disso">${icon("down")}<span class="lbl">Menos</span></button>
+          ${opts.local ? "" : `<button data-act="ai" title="É conteúdo de IA: esconde" aria-label="É IA">${icon("ai")}<span class="lbl">É IA</span></button>`}
         </div>
       </div>
     </div>
@@ -281,7 +289,7 @@ async function savePopover(anchor, p, excludeId) {
   pop.innerHTML = `<h4>Salvar em</h4>
     <div class="list">${ordered.map(c => `
       <div class="item" data-id="${c.id}"><span>${esc(c.name)}</span>
-        <span class="tag">${(p.saved_in || []).includes(c.id) ? "Salvo ✓" : ""}</span></div>`).join("")
+        <span class="tag">${(p.saved_in || []).includes(c.id) ? "Salvo" : ""}</span></div>`).join("")
       || `<div class="status" style="padding:10px">${excludeId ? "Nenhuma outra coleção" : "Nenhuma coleção ainda"}</div>`}</div>
     <form><input type="text" placeholder="Nova coleção" required><button class="primary">Criar</button></form>`;
   placePopover(pop, anchor.getBoundingClientRect());
@@ -323,7 +331,7 @@ async function focusPanel(box, p, { prompt = false, done = () => {} } = {}) {
   const chip = (t, label) => `<span class="fchip${chosen.has(t) ? " on" : ""}" data-t="${esc(t)}">${esc(label)}</span>`;
   box.innerHTML = `<h4>O que te chamou atenção?</h4>
     <div class="muted fhint">Opcional. Escolha uma ou mais: o feed passa a buscar mais disso${prompt ? "" : ", e o resto desse pin quase não conta"}.</div>
-    <div class="fchips">${chip(VISUAL, "✨ O visual em geral")}${f.options.map(t => chip(t, t)).join("")}</div>
+    <div class="fchips">${chip(VISUAL, "O visual em geral")}${f.options.map(t => chip(t, t)).join("")}</div>
     <div class="facts"><button class="primary" data-ok>Pronto</button>
       ${prompt ? `<button data-skip>Agora não</button><button class="ghost" data-never>Não perguntar mais</button>`
         : f.chosen.length ? `<button data-clear>Limpar</button>` : ""}</div>`;
@@ -364,12 +372,15 @@ function openPin(p, opts = {}) {
   m.innerHTML = `<div class="sheet">
     <div class="pic"><img referrerpolicy="no-referrer" src="${esc(opts.local ? src : (isVideo(p) ? p.thumb : src))}" alt="${esc(p.alt)}"></div>
     <div class="info">
-      <button class="ghost close" data-x>✕</button>
+      <button class="ghost close" data-x aria-label="Fechar">${icon("close")}</button>
       <div class="acts">
         <button class="primary" data-act="save">${opts.local ? "Salvar em…" : "Salvar"}</button>
-        <button data-a="like">👍 Mais</button><button data-a="dislike">👎 Menos</button>
+        <button data-a="like" title="Mostrar mais disso">${icon("up")}Mais</button>
+        <button data-a="dislike" title="Mostrar menos disso">${icon("down")}Menos</button>
+        <button data-a="ai" title="É conteúdo de IA: esconde"></button>
+      </div>
+      <div class="links">
         <button data-a="similar">Buscar parecidos</button>
-        <button data-a="ai" title="É conteúdo de IA: esconde">🤖 É IA</button>
         <button data-a="why">Por que estou vendo isso?</button>
         <button data-a="focus" title="Diga qual parte dessa imagem você curtiu">O que chamou atenção?</button>
       </div>
@@ -408,7 +419,7 @@ function openPin(p, opts = {}) {
     $('[data-a="like"]', m).classList.toggle("primary", p.status === "liked");
     $('[data-a="dislike"]', m).classList.toggle("primary", p.status === "disliked");
     const ai = $('[data-a="ai"]', m);
-    ai.classList.toggle("primary", !!p.ai); ai.textContent = p.ai ? "🤖 Marcado como IA" : "🤖 É IA";
+    ai.classList.toggle("primary", !!p.ai); ai.innerHTML = icon("ai") + (p.ai ? "Marcado como IA" : "É IA");
   };
   sync();
   m.onclick = async e => {
@@ -465,7 +476,7 @@ async function showWhy(box, p) {
   try { w = await api(`/api/why?sig=${encodeURIComponent(p.sig)}`); }
   catch (err) { box.innerHTML = `<div class="muted">Não deu: ${esc(err.message)}</div>`; return; }
   const terms = (arr, cls) => arr.map(t => `<span class="wterm ${cls}">${esc(t.term)} <b>${t.w > 0 ? "+" : ""}${t.w}</b>
-      <button data-mute="${esc(t.term)}" title="Apagar essa tag do seu gosto">×</button></span>`).join("");
+      <button data-mute="${esc(t.term)}" title="Apagar essa tag do seu gosto">${icon("close")}</button></span>`).join("");
   const sim = w.similar;
   box.innerHTML = `
     ${sim ? `<div class="wsim"><img referrerpolicy="no-referrer" src="${esc(sim.src)}" alt="">
@@ -527,10 +538,17 @@ function topicRow({ label, list, api: base, placeholder, neg, added }) {
   bar.className = "bar" + (neg ? " neg" : "");
   const chip = t => `<span class="chip${neg ? " neg" : ""}">${neg ? `<span>${esc(t)}</span>`
       : `<a href="/?q=${encodeURIComponent(t)}" data-nav>${esc(t)}</a>`}
-      <button data-rm="${esc(t)}" title="Remover">×</button></span>`;
+      <button data-rm="${esc(t)}" title="Remover">${icon("close")}</button></span>`;
   bar.innerHTML = `<span class="label">${esc(label)}</span>
-    <form class="chip add"><input type="text" placeholder="${esc(placeholder)}" enterkeyhint="done"></form>
-    ${list.map(chip).join("")}`;
+    <div class="chips"><form class="chip add"><input type="text" placeholder="${esc(placeholder)}" enterkeyhint="done"></form>
+      ${list.map(chip).join("")}</div>
+    ${list.length > 6 ? `<button class="ghost more" aria-expanded="false">Ver todos (${list.length})</button>` : ""}`;
+  const more = $(".more", bar);
+  if (more) more.onclick = () => {
+    const open = bar.classList.toggle("all");
+    more.setAttribute("aria-expanded", open);
+    more.textContent = open ? "Ver menos" : `Ver todos (${bar.querySelectorAll("[data-rm]").length})`;
+  };
   bar.onclick = async e => {
     const rm = e.target.closest("[data-rm]");
     if (rm) { await api(base + "/remove", { topic: rm.dataset.rm }); rm.parentElement.remove(); }
@@ -574,7 +592,7 @@ async function feedPage() {
     const head = document.createElement("div");
     head.className = "searchhead";
     head.innerHTML = `<h2>Mais como “${esc(c ? c.name : "coleção")}”</h2>
-      <a href="/colecao?id=${col}" data-nav><button>← Voltar pra coleção</button></a>`;
+      <a href="/colecao?id=${col}" data-nav><button>Voltar pra coleção</button></a>`;
     app.append(head);
   } else if (q) {
     const list = await api("/api/interests");
@@ -584,7 +602,7 @@ async function feedPage() {
     head.innerHTML = `<h2>${esc(q)}</h2>
       ${isInterest ? `<span class="muted">Já é um dos seus temas</span>` : `<button data-add>+ Usar como tema no feed</button>`}`;
     const add = $("[data-add]", head);
-    if (add) add.onclick = async () => { await api("/api/interests/add", { topic: q }); add.replaceWith("Adicionado aos seus temas ✓"); };
+    if (add) add.onclick = async () => { await api("/api/interests/add", { topic: q }); add.replaceWith("Adicionado aos seus temas"); };
     app.append(head);
   } else {
     const { bar, list } = await interestsBar();
@@ -592,7 +610,7 @@ async function feedPage() {
     if (!list.length && !profile.top.length) {
       app.innerHTML = `<div class="empty">
         <h2>O que você quer ver?</h2>
-        <p>Adicione alguns temas pra começar. Depois, cada 👍, 👎 e cada pin salvo ajusta o feed pro seu gosto.
+        <p>Adicione alguns temas pra começar. Depois, cada "mais", "menos" e cada pin salvo ajusta o feed pro seu gosto.
         Tudo fica no seu computador: nada é salvo na sua conta do Pinterest.</p>
         <form><input type="text" placeholder="ex.: identidade visual, cozinha escandinava…"><button class="primary">Adicionar</button></form>
         <div class="suggest">${STARTERS.map(s => `<button data-s="${esc(s)}">${esc(s)}</button>`).join("")}</div></div>`;
@@ -601,8 +619,8 @@ async function feedPage() {
         if (v) { await api("/api/interests/add", { topic: v }); route(); }
       };
       app.querySelectorAll("[data-s]").forEach(b => b.onclick = async () => {
-        await api("/api/interests/add", { topic: b.dataset.s }); b.disabled = true; b.textContent = "✓ " + b.dataset.s;
-        const go2 = $("#startBtn") || Object.assign(document.createElement("button"), { id: "startBtn", className: "primary", textContent: "Ver meu feed →", onclick: route });
+        await api("/api/interests/add", { topic: b.dataset.s }); b.disabled = true; b.classList.add("on");
+        const go2 = $("#startBtn") || Object.assign(document.createElement("button"), { id: "startBtn", className: "primary", textContent: "Ver meu feed", onclick: route });
         $(".empty", app).append(go2);
       });
       return;
@@ -641,7 +659,7 @@ async function collectionPage() {
       <button class="primary" data-a="more" title="Feed com coisas parecidas com essa coleção">Mais disso</button>
       ${isLocal() ? `<button data-a="open">Abrir pasta</button>` : ""}<button data-a="rename">Renomear</button>
       <button class="danger" data-a="delete">Excluir</button>
-      <a href="/colecoes" data-nav><button>← Coleções</button></a></div></div>`;
+      <a href="/colecoes" data-nav><button>Todas as coleções</button></a></div></div>`;
   $(".actions", app).onclick = async e => {
     const a = e.target.closest("[data-a]")?.dataset.a;
     try {
@@ -676,22 +694,24 @@ function visualBox(v) {
 async function profileModal() {
   const p = await api("/api/profile");
   const m = $("#modal");
-  const rows = arr => arr.map(t => `<div class="term"><span>${esc(t.term)}</span>
-      <span><b>${t.w > 0 ? "+" : ""}${t.w}</b><button class="ghost" data-mute="${esc(t.term)}" title="Apagar essa tag do seu gosto">×</button></span></div>`).join("")
+  const peak = Math.max(1, ...[...p.top, ...p.low].map(t => Math.abs(t.w)));
+  const rows = arr => arr.map(t => `<div class="term${t.w < 0 ? " neg" : ""}"><span>${esc(t.term)}</span>
+      <i style="--w:${Math.round(100 * Math.abs(t.w) / peak)}%"></i>
+      <b>${t.w > 0 ? "+" : ""}${t.w}</b><button class="ghost" data-mute="${esc(t.term)}" title="Apagar essa tag do seu gosto" aria-label="Apagar ${esc(t.term)}">${icon("close")}</button></div>`).join("")
     || `<div class="muted">Nada ainda</div>`;
   const groups = (p.groups || []).map(g => `<div class="term"><span>${g.phrases.map(esc).join(" · ")}</span>
       <span class="muted">${g.size} fotos</span></div>`).join("");
-  m.innerHTML = `<div class="profile"><button class="ghost" data-x style="float:right;margin:-6px -6px 0 0">✕</button><h2>O que o algoritmo aprendeu</h2>
-    <p class="muted">Além do visual, conta as tags das imagens que você curtiu (+1), salvou (+1,4), abriu e ficou olhando (+0,3 a +0,5)
+  m.innerHTML = `<div class="profile"><button class="ghost close" data-x aria-label="Fechar">${icon("close")}</button><h2>O que o algoritmo aprendeu</h2>
+    <details class="how"><summary>Como o gosto é calculado</summary><p class="muted">Além do visual, conta as tags das imagens que você curtiu (+1), salvou (+1,4), abriu e ficou olhando (+0,3 a +0,5)
     ou marcou como "mostrar menos" (−1,5). Se você disse o que te chamou atenção num pin, as tags escolhidas valem quase o dobro
     e as outras dele quase nada; se não disse, o feed testa cada tag sozinha e aprende pelo que você faz.
     Tema que você vê e passa reto ganha menos espaço. O que você fez há ${p.half_life} dias vale metade (o gosto muda); nunca menos que 20%.
-    Tag sem sentido? Clique no × pra apagar ela do seu gosto.</p>
+    Tag sem sentido? Clique no × pra apagar ela do seu gosto.</p></details>
     ${visualBox(p.visual)}
     <p><b>Filtro de IA</b><br><span class="muted">O Pinterest só filtra IA pra quem está logado, então o PinLocal filtra sozinho:
       esconde pins com “midjourney”, “ai-generated”, “gerada com IA” e parecidos no texto, e analisa cada imagem neste PC
       com um modelo que reconhece as marcas dos geradores ${p.ai.on ? `(${p.ai.seen} analisadas)` : "(modelos não baixados: rode setup.py)"}.
-      Errou? Use “Desfazer” ou marque 🤖 “É IA” no que passar (${p.ai.marked} marcados).
+      Errou? Use “Desfazer” ou marque “É IA” no que passar (${p.ai.marked} marcados).
       ${p.ai.hidden} pins escondidos até agora.</span></p>
     ${groups ? `<h3>Grupos de imagens parecidas</h3><p class="muted">Suas fotos curtidas/salvas agrupadas pelo visual.
       Cada grupo vira buscas pelas tags que as fotos dele têm em comum.</p>${groups}` : ""}
