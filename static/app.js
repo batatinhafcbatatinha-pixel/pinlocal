@@ -110,7 +110,7 @@ function card(p, opts) {
         <div class="row bottom">
           <button data-act="like" title="Mostrar mais disso">👍<span class="lbl"> Mais</span></button>
           <button data-act="dislike" title="Mostrar menos disso">👎<span class="lbl"> Menos</span></button>
-          ${opts.local ? "" : `<button data-act="ai" title="É conteúdo de IA: esconde e aprende a esconder parecidos">🤖<span class="lbl"> É IA</span></button>`}
+          ${opts.local ? "" : `<button data-act="ai" title="É conteúdo de IA: esconde">🤖<span class="lbl"> É IA</span></button>`}
         </div>
       </div>
     </div>
@@ -126,10 +126,32 @@ function card(p, opts) {
 const isVideo = p => !!(p.video || p.is_video || p.local_video);
 async function videoSrc(p, opts = {}) {
   if (opts.local && p.local_video) return `/media/${p.sig}`;
-  if (p.video) return p.video;
+  if (p.video) return playable(p);
   if (!p.is_video) return null;
   try { p.video = (await api(`/api/video?sig=${encodeURIComponent(p.sig)}`)).url; } catch { p.video = null; }
-  return p.video;
+  return playable(p);
+}
+// Vídeo que só existe em HLS: o servidor junta imagem e som num MP4.
+const playable = p => /\.m3u8/.test(p.video || "") ? `/hls/${p.sig}.mp4` : p.video;
+// O endereço do vídeo pode não existir no Pinterest: na 1ª falha o servidor procura o certo; na 2ª, desiste.
+function repairVideo(v, p, opts, { onFixed, onFail } = {}) {
+  let tried = false;
+  v.addEventListener("error", async () => {
+    let url = null, off = false;
+    if (!tried && !(opts.local && p.local_video)) {
+      tried = true;
+      try { ({ url, off } = await api(`/api/video?check=1&sig=${encodeURIComponent(p.sig)}`)); } catch { /* sem conserto */ }
+    }
+    if (off && !opts.local) {      // não existe mais no Pinterest: tira da tela
+      document.querySelectorAll(`.card[data-sig="${p.sig}"]`).forEach(el => el.remove());
+      if (v.closest("#modal")) { closeModal(); toast("Esse vídeo saiu do ar; tirei do feed."); }
+      return;
+    }
+    if (!v.isConnected) return;
+    if (!url) return onFail && onFail();
+    p.video = url; v.src = playable(p);
+    onFixed && onFixed(playable(p));
+  });
 }
 function hoverPlay(el, p, opts) {
   const wrap = $(".imgwrap", el);
@@ -142,7 +164,8 @@ function hoverPlay(el, p, opts) {
     v = document.createElement("video");
     Object.assign(v, { src, muted: true, loop: true, playsInline: true, autoplay: true });
     v.className = "preview";
-    v.addEventListener("loadedmetadata", () => noteDuration(p, v.duration), { once: true });
+    repairVideo(v, p, opts, { onFail: () => { if (v) { v.remove(); v = null; } } });
+    v.addEventListener("loadedmetadata", e => noteDuration(p, e.target.duration), { once: true });
     wrap.insertBefore(v, $(".badges", wrap));
   });
   wrap.addEventListener("mouseleave", () => { on = false; if (v) { v.remove(); v = null; } });
@@ -185,7 +208,7 @@ async function onCardClick(e, el, p, opts) {
     if (p.status === "disliked" && !opts.local) dismiss(el, p);
   }
   if (act === "ai" && await setAI(p, true))
-    dismiss(el, p, "Marcado como IA. Vou esconder imagens quase iguais a essa.", () => setAI(p, false));
+    dismiss(el, p, "Marcado como IA.", () => setAI(p, false));
   if (act === "remove") {
     await api("/api/unsave", { sig: p.sig, collection_id: opts.collectionId });
     el.classList.add("gone"); setTimeout(() => el.remove(), 250);
@@ -201,8 +224,34 @@ async function setStatus(p, action) {
 }
 
 async function setAI(p, on) {
-  try { await api("/api/ai", { sig: p.sig, on }); p.ai = on; return true; }
+  try {
+    await api("/api/ai", { sig: p.sig, on }); p.ai = on;
+    if (!on) document.querySelectorAll(`.card[data-sig="${p.sig}"]`).forEach(el => el.voltar && el.voltar());
+    return true;
+  }
   catch (err) { toast(err.message); return false; }
+}
+
+// Pins já na tela somem quando a análise de IA (em segundo plano no PC) termina.
+const iaVistos = new Set();   // já resolvidos ou desfeitos: não pergunta de novo
+async function vigiarIA() {
+  let espera = 15000;
+  try {
+    const cards = document.hidden || location.pathname !== "/" ? [] : [...document.querySelectorAll(".card[data-sig]")]
+      .filter(el => !iaVistos.has(el.dataset.sig) && el.getBoundingClientRect().bottom > -300)
+      .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).slice(0, 60);
+    if (cards.length) {
+      const r = await api("/api/ai/tela", { sigs: cards.map(el => el.dataset.sig) });
+      for (const el of cards) {
+        const p = pins.get(el.dataset.sig);
+        if (!p || !r.hide.includes(p.sig)) continue;
+        iaVistos.add(p.sig);
+        dismiss(el, p, "Parece feita por IA.", () => setAI(p, false));
+      }
+      if (r.wait) espera = 4000;
+    }
+  } catch { /* servidor fechado: tenta depois */ }
+  setTimeout(vigiarIA, espera);
 }
 
 function dismiss(el, p, msg = "Beleza, vou mostrar menos coisas assim.", undo = () => setStatus(p, "clear")) {
@@ -210,9 +259,8 @@ function dismiss(el, p, msg = "Beleza, vou mostrar menos coisas assim.", undo = 
   const box = document.createElement("div");
   box.className = "dismissed"; box.style.minHeight = Math.min(h, 160) + "px";
   box.innerHTML = `${esc(msg)}<br><button>Desfazer</button>`;
-  $("button", box).onclick = async ev => {
-    ev.stopPropagation(); await undo(); box.replaceWith(wrap);
-  };
+  el.voltar = () => { if (box.isConnected) box.replaceWith(wrap); paint(el, p); };   // o botão reflete o estado de agora
+  $("button", box).onclick = async ev => { ev.stopPropagation(); await undo(); el.voltar(); };
   wrap.replaceWith(box);
 }
 
@@ -321,7 +369,7 @@ function openPin(p, opts = {}) {
         <button class="primary" data-act="save">${opts.local ? "Salvar em…" : "Salvar"}</button>
         <button data-a="like">👍 Mais</button><button data-a="dislike">👎 Menos</button>
         <button data-a="similar">Buscar parecidos</button>
-        <button data-a="ai" title="É conteúdo de IA: esconde parecidos">🤖 É IA</button>
+        <button data-a="ai" title="É conteúdo de IA: esconde">🤖 É IA</button>
         <button data-a="why">Por que estou vendo isso?</button>
         <button data-a="focus" title="Diga qual parte dessa imagem você curtiu">O que chamou atenção?</button>
       </div>
@@ -343,8 +391,16 @@ function openPin(p, opts = {}) {
       const v = document.createElement("video");
       Object.assign(v, { src: vsrc, controls: true, autoplay: true, loop: true, playsInline: true, poster: opts.local ? src : p.thumb });
       v.addEventListener("loadedmetadata", () => noteDuration(p, v.duration), { once: true });
+      const a = $("[data-orig]", m), img = $("img", pic), href = a && a.href, label = a && a.textContent;
+      repairVideo(v, p, opts, {
+        onFixed: url => { if (a) a.href = url; },
+        onFail: () => {
+          if (img) pic.replaceChildren(img);
+          if (a) { a.href = href; a.textContent = label; }
+          toast("Não deu pra tocar esse vídeo.");
+        },
+      });
       pic.replaceChildren(v);
-      const a = $("[data-orig]", m);
       if (a) { a.href = vsrc; a.textContent = "Abrir vídeo"; }
     });
   }
@@ -374,7 +430,7 @@ function openPin(p, opts = {}) {
         sync();
         if (p.ai) { toast("Marcado como IA", async () => { await setAI(p, false); sync(); });
           document.querySelectorAll(`.card[data-sig="${p.sig}"]`).forEach(el => !opts.local && dismiss(el, p,
-            "Marcado como IA. Vou esconder imagens quase iguais a essa.", () => setAI(p, false))); }
+            "Marcado como IA.", () => setAI(p, false))); }
       }
       return;
     }
@@ -394,12 +450,11 @@ async function muteTerm(term, el) {
 function aiLine(ai) {
   if (!ai) return "";
   if (ai.flag) return `<div class="neg-note">Filtro de IA: <b>${esc(ai.flag)}</b> (seria escondido)</div>`;
-  if (ai.marks < ai.need) return `<div class="muted">Filtro de IA visual: ainda aprendendo (${ai.marks}/${ai.need} pins marcados “É IA”)</div>`;
-  if (ai.ai_sim == null) return `<div class="muted">Filtro de IA: sem vetor visual pra esse pin ainda</div>`;
-  const close = ai.ai_sim >= ai.threshold - 0.05;
-  return `<div class="${close ? "neg-note" : "muted"}">Filtro de IA: semelhança com o que você marcou ${Math.round(ai.ai_sim * 100)}%
-    (esconde a partir de ${Math.round(ai.threshold * 100)}% e se for mais parecido com IA do que com seus favoritos, ${Math.round(ai.real_sim * 100)}%)
-    ${close ? "— passou raspando" : ""}</div>`;
+  if (!ai.on) return `<div class="muted">Filtro de IA pela imagem: modelos não baixados (rode setup.py). Só o texto está valendo.</div>`;
+  if (ai.nota == null) return `<div class="muted">Filtro de IA: essa imagem ainda não foi analisada</div>`;
+  if (ai.nota < 0) return `<div class="muted">Filtro de IA: não deu pra analisar essa imagem</div>`;
+  const close = ai.nota >= ai.corte - 0.2;
+  return `<div class="${close ? "neg-note" : "muted"}">Filtro de IA: ${Math.round(ai.nota * 100)}% de chance de ser IA (esconde a partir de ${Math.round(ai.corte * 100)}%)</div>`;
 }
 
 async function showWhy(box, p) {
@@ -634,8 +689,9 @@ async function profileModal() {
     Tag sem sentido? Clique no × pra apagar ela do seu gosto.</p>
     ${visualBox(p.visual)}
     <p><b>Filtro de IA</b><br><span class="muted">O Pinterest só filtra IA pra quem está logado, então o PinLocal filtra sozinho:
-      esconde pins com “midjourney”, “ai-generated”, “gerada com IA” e parecidos no texto, e aprende pelo visual com o
-      que você marca 🤖 “É IA” (${p.ai.marked} marcados${p.ai.marked < p.ai.need ? `, o visual começa com ${p.ai.need}` : ""}).
+      esconde pins com “midjourney”, “ai-generated”, “gerada com IA” e parecidos no texto, e analisa cada imagem neste PC
+      com um modelo que reconhece as marcas dos geradores ${p.ai.on ? `(${p.ai.seen} analisadas)` : "(modelos não baixados: rode setup.py)"}.
+      Errou? Use “Desfazer” ou marque 🤖 “É IA” no que passar (${p.ai.marked} marcados).
       ${p.ai.hidden} pins escondidos até agora.</span></p>
     ${groups ? `<h3>Grupos de imagens parecidas</h3><p class="muted">Suas fotos curtidas/salvas agrupadas pelo visual.
       Cada grupo vira buscas pelas tags que as fotos dele têm em comum.</p>${groups}` : ""}
@@ -693,3 +749,4 @@ $("#phoneBtn").onclick = async () => {
 };
 if (window.matchMedia("(hover: none)").matches || location.hostname !== "127.0.0.1") $("#phoneBtn").classList.add("hidden");
 route();
+vigiarIA();

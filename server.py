@@ -4,9 +4,12 @@ Rodar:  python server.py   (abre http://127.0.0.1:8765)
 Só usa a biblioteca padrão do Python, então não precisa instalar nada.
 """
 import contextlib
+import functools
+import itertools
 import json
 import math
 import os
+import queue
 import random
 import re
 import shutil
@@ -20,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, unquote
 
+import hls
+import ia
 import net
 import pinterest
 import reddit
@@ -84,6 +89,8 @@ with db() as _c:
         _c.execute("ALTER TABLE pins ADD COLUMN status_at REAL")  # quando curtiu/rejeitou (antigos: usa 'added')
     if "ai" not in _cols:
         _c.execute("ALTER TABLE pins ADD COLUMN ai INTEGER DEFAULT 0")  # 1 = você marcou "É IA"; 2 = filtro escondeu
+    if "ia_nota" not in _cols:
+        _c.execute("ALTER TABLE pins ADD COLUMN ia_nota REAL")   # chance de ser IA (ia.py); NULL = não analisado; -1 = falhou
     for _col, _typ in (("opens", "INTEGER DEFAULT 0"),   # quantas vezes abriu o pin
                        ("dwell", "REAL DEFAULT 0"),        # segundos olhando o pin aberto (somados)
                        ("opened_at", "REAL"),
@@ -112,16 +119,16 @@ OPEN_MIN, OPEN_LONG = 3.0, 12.0
 WORD_FACTOR = 0.35
 
 
+@functools.lru_cache(maxsize=4000)
+def _words(texts):
+    return tuple(dict.fromkeys(w for t in texts for w in re.findall(r"[a-zà-ÿ]{3,}", t.lower()) if w not in STOP))
+
+
 def features(pin):
     phrases = set(pin.get("annotations") or [])
-    words = set()
     bname = (pin.get("board") or {}).get("name") or ""
-    text = [pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:300], bname]
-    for t in list(phrases) + text:
-        for w in re.findall(r"[a-zà-ÿ]{3,}", t.lower()):
-            if w not in STOP:
-                words.add(w)
-    return phrases, words
+    text = (pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:300], bname)
+    return phrases, set(_words((*phrases, *text)))
 
 
 HALF_LIFE_DAYS = 90     # curtida/salvo de 90 dias atrás vale metade...
@@ -550,7 +557,7 @@ def visual_profile(c):
     if key == _vcache["key"]:
         return _vcache
     if not visual.ENABLED:
-        _vcache.update(key=key, t=time.time(), clusters=[], pos=None, pos_w=None, neg=None, neg_w=None)
+        _vcache.update(key=key, t=time.time(), clusters=[], pos=None, pos_w=None, neg=None, neg_w=None, gosto=None)
         return _vcache
     np = visual.np
     mults = term_mults(c)
@@ -567,6 +574,7 @@ def visual_profile(c):
         elif nw < 0 and r["status"] == "disliked":
             neg_vecs.append(v)
             neg_w.append(abs(nw))
+    n_rej = len(neg_vecs)     # só rejeição de verdade ensina o gosto; "É IA" não quer dizer que o estilo é ruim
     # Inclui marcações "É IA" (ai=1) como repulsão suave no espaço visual
     for r in c.execute("SELECT emb FROM pins WHERE ai=1 AND length(emb)>0"):
         neg_vecs.append(visual.from_blob(r["emb"]))
@@ -595,7 +603,8 @@ def visual_profile(c):
             cl["phrases"] = phrases
             cl["label"] = phrases[0] if phrases else f"estilo #{len(clusters) + 1}"
             clusters.append(cl)
-    _vcache.update(key=key, t=time.time(), clusters=clusters, pos=pos, pos_w=pw_arr, neg=neg, neg_w=nw_arr)
+    _vcache.update(key=key, t=time.time(), clusters=clusters, pos=pos, pos_w=pw_arr, neg=neg, neg_w=nw_arr,
+                   gosto=visual.perfil_gosto(pos, pw_arr, neg[:n_rej], nw_arr[:n_rej]))
     return _vcache
 
 
@@ -846,9 +855,10 @@ def slot_rates(c):
 # ------------------------------------------------- filtro de conteúdo de IA
 # O Pinterest só filtra IA pra conta logada (e não manda nenhuma marcação de IA pro visitante anônimo).
 # 1) Texto: só termos inequívocos ("midjourney", "ai-generated", "gerada com IA", #aiart...). Esconde.
-# 2) Visual: aprende SÓ com o que você marca "É IA" (os pins achados pelo texto não servem de exemplo:
-#    testando, o detector aprendia o assunto deles, batom e academia, e não o "jeito" de IA).
-#    Esconde o que é quase igual a algo marcado e mais parecido com isso do que com seus favoritos.
+# 2) Imagem: duas redes treinadas pra achar as marcas que o gerador deixa nos pixels (ia.py). Roda em segundo
+#    plano; pin que já está na tela some quando a análise termina.
+# O que você marca "É IA" some na hora e continua pesando contra parecidos no "Meu gosto". Desmarcar um pin
+# também vale: ele não é mais escondido (ai=-1).
 AI_TEXT = re.compile(
     r"(midjourney|stable ?diffusion|\bai[- ]generated\b|\bgenerated (by|with|using) (an )?ai\b|\bmade (with|by|using) ai\b"
     r"|#ai(art|artwork|generated|girl|model|influencer|photo|photography|beauty|woman|women|creator)\b|#midjourney"
@@ -856,62 +866,98 @@ AI_TEXT = re.compile(
     r"|\b(feit|criad)[oa]s? (por|com) (ia|ai|intelig[eê]ncia artificial)\b"
     r"|\b(arte|imagem|foto|modelo|influencer|garota|mulher) (de|com|por|feita com|gerada por) (ia|ai)\b"
     r"|\bai (art|artwork|influencer|model|girl)\b|\b(arte|garota|mulher|modelo|influencer) (ia|ai)\b|\bnano banana\b)", re.I)
-AI_MIN_MARKS = 5       # o visual só entra depois de 5 pins marcados "É IA"
-AI_SIM = 0.88          # quase igual a um pin marcado...
-AI_MARGIN = 0.03       # ... e mais parecido com ele do que com seus favoritos
-_aicache = {"key": None, "A": None, "P": None, "n": 0}
 
-
-def ai_text(pin):
-    m = AI_TEXT.search(" | ".join([pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:500]]
-                                  + list(pin.get("annotations") or [])))
+@functools.lru_cache(maxsize=4000)
+def _ai_match(text):
+    m = AI_TEXT.search(text)
     return m.group(0) if m else None
 
 
-def ai_model(c):
-    key = _taste_key(c)
-    if key != _aicache["key"]:
-        np = visual.np if visual.ENABLED else None
-        A = [r["emb"] for r in c.execute("SELECT emb FROM pins WHERE ai=1 AND length(emb)>0")] if np else []
-        P = [r["emb"] for r, pw, _ in taste_rows(c) if pw > 0 and r["emb"]] if np else []
-        _aicache.update(key=key, n=len(A),
-                        A=np.stack([visual.from_blob(e) for e in A]) if len(A) >= AI_MIN_MARKS else None,
-                        P=np.stack([visual.from_blob(e) for e in P]) if P else None)
-    return _aicache
+def ai_text(pin):
+    return _ai_match(" | ".join([pin.get("title", ""), pin.get("alt", ""), (pin.get("description") or "")[:500]]
+                                + list(pin.get("annotations") or [])))
 
 
 def ai_check(c, items):
-    """items: [(pin, emb)] -> lista de motivo (None = ok, 'texto: ...' ou 'visual') e detalhes do visual."""
-    m = ai_model(c)
-    out, info = [None] * len(items), [None] * len(items)
-    if m["A"] is not None and visual.ENABLED:
-        idx = [i for i, (_, emb) in enumerate(items) if emb]
-        if idx:
-            V = visual.np.stack([visual.from_blob(items[i][1]) for i in idx])
-            amax = (V @ m["A"].T).max(axis=1)
-            if m["P"] is not None:
-                ps = V @ m["P"].T
-                k = min(3, ps.shape[1])
-                rmean = visual.np.sort(ps, axis=1)[:, -k:].mean(axis=1)
-            else:
-                rmean = visual.np.zeros(len(idx), visual.np.float32)
-            for j, i in enumerate(idx):
-                info[i] = {"ai_sim": round(float(amax[j]), 2), "real_sim": round(float(rmean[j]), 2)}
-    for i, (p, _) in enumerate(items):
+    """items: [(pin, nota)] -> lista de motivo (None = ok, 'texto: ...' ou 'imagem: 97%')."""
+    out = []
+    for p, nota in items:
         t = ai_text(p)
-        d = info[i]
-        out[i] = f"texto: “{t}”" if t else "visual" if d and d["ai_sim"] >= AI_SIM and \
-            d["ai_sim"] - d["real_sim"] >= AI_MARGIN else None
-    return out, info
+        out.append(f"texto: “{t}”" if t else f"imagem: {int(nota * 100)}%" if nota is not None and nota >= ia.CORTE else None)
+    return out
+
+
+_ia_tela = []          # pins que estão na tela agora: passam na frente
+_ia_wake = threading.Event()
+
+
+def ia_analisar(sig, data):
+    """Analisa um pin e guarda a nota. False = falha passageira (tenta depois)."""
+    try:
+        f = local_image(sig)
+        img = visual.Image.open(f) if f else visual.fetch_image(ia.url_grande(json.loads(data)["thumb"]))
+        nota = ia.nota(*ia.analisar(img))
+    except (net.Blocked, TimeoutError):
+        return False
+    except Exception as e:
+        print(f"[aviso] análise de IA falhou: {e}", file=sys.stderr)
+        nota = -1.0
+    with db_lock, db() as c:
+        c.execute("UPDATE pins SET ia_nota=? WHERE sig=?", (nota, sig))
+        if nota >= ia.CORTE:
+            c.execute("UPDATE pins SET ai=2, shown=1 WHERE sig=? AND ai=0 AND status='' "
+                      "AND NOT EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)", (sig,))
+    return True
+
+
+def ia_proximo(c):
+    """Próximo pin sem nota: primeiro os da tela, depois os que vão entrar no feed."""
+    for sig in list(_ia_tela):
+        r = c.execute("SELECT sig, data FROM pins WHERE sig=? AND ia_nota IS NULL AND ai=0", (sig,)).fetchone()
+        if r:
+            return r
+    return c.execute("SELECT sig, data FROM pins WHERE ia_nota IS NULL AND ai=0 AND shown=0 AND status='' "
+                     "ORDER BY added DESC LIMIT 1").fetchone()
+
+
+def ia_worker():
+    while True:
+        _ia_wake.wait(timeout=30)
+        _ia_wake.clear()
+        try:
+            while not net.paused():
+                with db_lock, db() as c:
+                    r = ia_proximo(c)
+                if not r:
+                    break
+                with net.background() if r["sig"] not in _ia_tela else contextlib.nullcontext():
+                    if not ia_analisar(r["sig"], r["data"]):
+                        break
+        except Exception:
+            traceback.print_exc()
+
+
+def ia_tela(sigs):
+    """A tela avisa quais pins mostra; responde quais esconder e quantos faltam analisar."""
+    sigs = [str(s) for s in sigs][:60]
+    if not ia.ENABLED or not sigs:
+        return {"hide": [], "wait": 0}
+    _ia_tela[:] = sigs
+    _ia_wake.set()
+    q = ",".join("?" * len(sigs))
+    with db_lock, db() as c:
+        hide = [r[0] for r in c.execute(f"SELECT sig FROM pins WHERE ai=2 AND ia_nota>=? AND sig IN ({q})", [ia.CORTE] + sigs)]
+        wait = c.execute(f"SELECT COUNT(*) FROM pins WHERE ia_nota IS NULL AND ai=0 AND sig IN ({q})", sigs).fetchone()[0]
+    return {"hide": hide, "wait": wait}
 
 
 def ai_drop(c, pins, info):
-    """Tira os pins de IA da lista (info: sig -> linha com emb/ai) e marca como escondidos."""
-    flags, _ = ai_check(c, [(p, info[p["sig"]]["emb"] if info.get(p["sig"]) else None) for p in pins])
+    """Tira os pins de IA da lista (info: sig -> linha com ia_nota/ai) e marca como escondidos."""
+    flags = ai_check(c, [(p, info[p["sig"]]["ia_nota"] if info.get(p["sig"]) else None) for p in pins])
     keep = []
     for p, f in zip(pins, flags):
         r = info.get(p["sig"])
-        if f or (r and r["ai"] == 1):
+        if (f and not (r and r["ai"] == -1)) or (r and r["ai"] == 1):
             c.execute("UPDATE pins SET ai=CASE WHEN ai=1 THEN 1 ELSE 2 END, shown=1 WHERE sig=?", (p["sig"],))
         else:
             keep.append(p)
@@ -922,6 +968,14 @@ def ai_drop(c, pins, info):
 
 DUP_HAMMING = 6        # bits diferentes no hash perceptual (de 64) pra considerar a mesma imagem
 DUP_COS = 0.955        # similaridade visual (CLIP) a partir da qual é a mesma foto/vídeo
+
+
+@functools.lru_cache(maxsize=20000)
+def _media_key(url):
+    pu = urlparse(url)
+    if pu.hostname == "v.redd.it":   # todo vídeo do Reddit se chama CMAF_720.mp4: o id é a pasta
+        return "v.redd.it" + os.path.dirname(pu.path)
+    return os.path.basename(pu.path)   # mesmo arquivo em outra resolução
 
 
 class Dedup:
@@ -936,15 +990,7 @@ class Dedup:
 
     @staticmethod
     def _keys(pin):
-        out = set()
-        for u in (pin.get("video"), pin.get("image")):
-            if u:
-                pu = urlparse(u)
-                if pu.hostname == "v.redd.it":   # todo vídeo do Reddit se chama CMAF_720.mp4: o id é a pasta
-                    out.add("v.redd.it" + os.path.dirname(pu.path))
-                else:
-                    out.add(os.path.basename(pu.path))   # mesmo arquivo em outra resolução
-        return out
+        return {_media_key(u) for u in (pin.get("video"), pin.get("image")) if u}
 
     def add(self, sig, pin, phash, emb):
         self.sigs.add(sig)
@@ -971,8 +1017,19 @@ class Dedup:
 
 # ------------------------------------------------------------- ranking
 
+_query_locks, _query_locks_lock = {}, threading.Lock()
+
+
 def fetch_query(query):
-    """Busca a próxima página de uma query e guarda os pins novos + guias relacionados. Retorna os pins."""
+    """Busca a próxima página de uma query e guarda os pins novos + guias relacionados. Retorna os pins.
+    Só espera se a MESMA query já estiver sendo buscada; o ritmo dos pedidos quem controla é o net.py."""
+    with _query_locks_lock:
+        lock = _query_locks.setdefault(query, threading.Lock())
+    with lock:
+        return _fetch_query(query)
+
+
+def _fetch_query(query):
     with db_lock, db() as c:
         row = c.execute("SELECT bookmark, exhausted FROM queries WHERE query=?", (query,)).fetchone()
     if row and row["exhausted"]:
@@ -992,13 +1049,16 @@ def fetch_query(query):
             old = c.execute("SELECT data FROM pins WHERE sig=?", (p["sig"],)).fetchone()
             if old:
                 prev = json.loads(old["data"])
-                if prev.get("video") and not p.get("video"):
+                if prev.get("video") and (not p.get("video") or prev.get("video_ok")):
                     p["video"] = prev["video"]          # não perde um vídeo já resolvido
+                for k in ("video_ok", "video_off"):
+                    if prev.get(k):
+                        p[k] = True
                 c.execute("UPDATE pins SET data=? WHERE sig=?", (json.dumps(p, ensure_ascii=False), p["sig"]))
             else:
                 c.execute("INSERT INTO pins(sig,data,query,added) VALUES(?,?,?,?)",
                           (p["sig"], json.dumps(p, ensure_ascii=False), query, now))
-    return pins
+    return [p for p in pins if not p.get("video_off")]
 
 
 def unseen_count(c):
@@ -1049,7 +1109,7 @@ def _fetch_safe(q):
 
 # ----------------------------------------------------- aprendizado visual
 
-emb_lock = threading.Lock()
+emb_lock = visual.Vez()     # uma análise por vez; a da tela passa na frente da de fundo
 wake = threading.Event()
 _pool = ThreadPoolExecutor(4)
 
@@ -1070,10 +1130,14 @@ def _load_image(r, bg=False):
         return None
 
 
-def _process(rows):
-    """Calcula hash perceptual (+ vetor visual, se o modelo estiver instalado) das linhas dadas."""
+def _load_images(rows):
     bg = net.is_bg()      # as threads do pool não herdam a prioridade; passa adiante
-    imgs = list(_pool.map(lambda r: _load_image(r, bg), rows))
+    return [_pool.submit(_load_image, r, bg) for r in rows]
+
+
+def _process(rows, loading=None):
+    """Calcula hash perceptual (+ vetor visual, se o modelo estiver instalado) das linhas dadas."""
+    imgs = [f.result() for f in loading or _load_images(rows)]
     later = {r["sig"] for r, im in zip(rows, imgs) if im is RETRY}
     ok = [(r, im) for r, im in zip(rows, imgs) if im is not None and im is not RETRY]
     hashes = {}
@@ -1110,15 +1174,15 @@ def embed_pending(limit=32, budget=None):
     """Calcula hash/vetor visual dos pins que ainda não têm. Prioridade: os que você marcou/salvou."""
     if not visual.HAVE_PIL:
         return 0
-    start, done = time.time(), 0
-    with emb_lock:
-        while done < limit and (budget is None or time.time() - start < budget):
+    start, done, bg = time.time(), 0, net.is_bg()
+    while done < limit and (budget is None or time.time() - start < budget):
+        with emb_lock(urgente=not bg):       # um lote por vez, pra tela não esperar a fila toda
             with db_lock, db() as c:
                 rows = c.execute(
                     "SELECT sig, data, status, emb, phash, EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig) AS saved "
                     f"FROM pins WHERE {_missing()} AND (shown=0 OR status!='' OR "
                     "EXISTS(SELECT 1 FROM saves s WHERE s.sig=pins.sig)) "
-                    "ORDER BY (status!='' OR saved) DESC, added DESC LIMIT 8").fetchall()
+                    f"ORDER BY (status!='' OR saved) DESC, added DESC LIMIT {4 if bg else 8}").fetchall()
             if not rows:
                 break
             if not _process(rows):
@@ -1127,22 +1191,61 @@ def embed_pending(limit=32, budget=None):
     return done
 
 
-def embed_sigs(sigs, budget=6.0):
-    """Hash/vetor de pins específicos (resultados de busca), com limite de tempo."""
+EMB_MIN = 16     # uma busca só responde depois de analisar isso (ou tudo, se vier menos)
+EMB_LOTE = 4
+
+
+def _missing_rows(sigs):
+    """Linhas de `sigs` que ainda não têm hash/vetor, na ordem dada."""
+    sigs = list(dict.fromkeys(sigs))
+    with db_lock, db() as c:
+        rows = {r["sig"]: r for r in c.execute(f"SELECT sig, data, emb, phash FROM pins WHERE {_missing()} AND sig IN "
+                                               f"({','.join('?' * len(sigs))})", sigs)}
+    return [rows[s] for s in sigs if s in rows]
+
+
+def embed_sigs(sigs, limit, stop=None):
+    """Hash/vetor de até `limit` pins específicos (resultados de busca). Retorna quantos analisou.
+    Enquanto um lote passa pelo modelo, as imagens do próximo já vão baixando."""
     if not visual.HAVE_PIL or not sigs:
-        return
-    start = time.time()
-    sigs = list(sigs)
-    with emb_lock:
-        for i in range(0, len(sigs), 16):
-            if time.time() - start > budget:
-                break
-            chunk = sigs[i:i + 16]
-            with db_lock, db() as c:
-                rows = c.execute(f"SELECT sig, data, emb, phash FROM pins WHERE {_missing()} AND sig IN "
-                                 f"({','.join('?' * len(chunk))})", chunk).fetchall()
-            if rows:
-                _process(rows)
+        return 0
+    done, ahead = 0, None
+    rows = _missing_rows(sigs)[:max(0, limit)]
+    while done < len(rows) and not (stop and stop.is_set()):
+        chunk, after = rows[done:done + EMB_LOTE], rows[done + EMB_LOTE:done + 2 * EMB_LOTE]
+        loading, ahead = ahead or _load_images(chunk), _load_images(after)
+        with emb_lock(urgente=not net.is_bg()):
+            _process(chunk, loading)
+        done += len(chunk)
+    for f in ahead or ():
+        f.cancel()
+    return done
+
+
+class _EmbedAhead:
+    """Vai analisando os pins de cada busca enquanto a próxima ainda espera a vez no Pinterest."""
+
+    def __init__(self):
+        self.done, self.stop, self.todo = 0, threading.Event(), queue.Queue()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while (sigs := self.todo.get()) is not None:
+            try:
+                self.done += embed_sigs(sigs, len(sigs), self.stop)
+            except Exception:
+                traceback.print_exc()
+
+    def add(self, pins):
+        self.todo.put([p["sig"] for p in pins])
+
+    def finish(self, sigs):
+        """As buscas acabaram: completa o mínimo com o que falta de `sigs`."""
+        self.stop.set()
+        self.todo.put(None)
+        self.thread.join()
+        embed_sigs(sigs, EMB_MIN - self.done)
 
 
 def background_worker():
@@ -1162,6 +1265,7 @@ def background_worker():
                         while embed_pending(limit=16):
                             pass
                         fill_pool(90, max_queries=1)
+                    check_videos()
                     while embed_pending(limit=16):
                         pass
         except Exception:
@@ -1254,6 +1358,7 @@ def _taste_scores(c, cands, weights, jitter, queries=None):
             mat, vp["pos"], vp["pos_w"], vp["clusters"],
             neg=vp["neg"], neg_w=vp["neg_w"], sess=sess_v, sess_w=sess_w)
         has_sess = sess_v is not None and len(sess_v) > 0
+        base = visual.np.empty(len(idx), visual.np.float32)
         for j, i in enumerate(idx):
             p_sim = float(ps[j])
             s_sim = float(ss[j])
@@ -1266,9 +1371,11 @@ def _taste_scores(c, cands, weights, jitter, queries=None):
                 v_tot = 0.84 * p_cal + 0.16 * s_cal - 1.15 * float(neg_pen[j])
             else:
                 v_tot = p_cal - 1.15 * float(neg_pen[j])
-            if float(neg_max[j]) > 0.90 and (float(neg_max[j]) - p_sim) > 0.03:
-                v_tot = -1.0
-            vis_cal[i] = v_tot
+            base[j] = v_tot
+        for j, (i, v_tot) in enumerate(zip(idx, visual.ajustar_gosto(vp["gosto"], mat, base))):
+            if float(neg_max[j]) > 0.90 and (float(neg_max[j]) - vis_pos[i]) > 0.03:
+                v_tot = -1.0          # quase igual a algo que você rejeitou
+            vis_cal[i] = float(v_tot)
 
     out = []
     for i, (p, _) in enumerate(cands):
@@ -1367,10 +1474,10 @@ class _FeedPicker:
         """Escolhe até k índices de cand_list balanceando nota com novidade visual e de origem."""
         picked = []
         while len(picked) < k:
-            avail = [i for i in cand_list if self.can_take(i, relax=relax)]
-            if not avail:
+            # Só os 40 primeiros disputam: para de conferir repetidos assim que os encontra.
+            window = list(itertools.islice((i for i in cand_list if self.can_take(i, relax=relax)), 40))
+            if not window:
                 break
-            window = avail[:40]
             bmat = visual.np.stack(self.vecs) if (self.vecs and visual.ENABLED) else None
             rmat = visual.np.stack(self.vecs[-6:]) if (self.vecs and visual.ENABLED) else None
             best_i, best_sc = None, -1e9
@@ -1443,10 +1550,10 @@ def build_feed(n, retry=True, rd_used=None):
         topics = taste_topics(c, weights)
         dedup = Dedup(c)
         # Pega tanto os mais recentes quanto uma amostra dos antigos não vistos (nenhum tema fica esquecido)
-        recent_rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' AND ai=0 "
+        recent_rows = c.execute("SELECT sig, data, emb, phash, query, ia_nota FROM pins WHERE shown=0 AND status='' AND ai=0 "
                                 "ORDER BY added DESC LIMIT 900").fetchall()
         seen_sigs = {r["sig"] for r in recent_rows}
-        older_rows = c.execute("SELECT sig, data, emb, phash, query FROM pins WHERE shown=0 AND status='' AND ai=0 "
+        older_rows = c.execute("SELECT sig, data, emb, phash, query, ia_nota FROM pins WHERE shown=0 AND status='' AND ai=0 "
                                "ORDER BY added ASC LIMIT 450").fetchall()
         rows = list(recent_rows) + [r for r in older_rows if r["sig"] not in seen_sigs]
 
@@ -1458,7 +1565,7 @@ def build_feed(n, retry=True, rd_used=None):
                 continue
             cands.append((p, r["emb"]))
             meta.append(r)
-        flags, _ = ai_check(c, cands)
+        flags = ai_check(c, [(p, r["ia_nota"]) for (p, _), r in zip(cands, meta)])
         if any(flags):                     # conteúdo de IA: some do feed
             for f, (p, _) in zip(flags, cands):
                 if f:
@@ -1558,7 +1665,7 @@ def explain(sig):
         pin = get_pin(c, sig)
         if not pin:
             raise KeyError("pin desconhecido")
-        row = c.execute("SELECT query, emb, slot FROM pins WHERE sig=?", (sig,)).fetchone()
+        row = c.execute("SELECT query, emb, slot, ia_nota FROM pins WHERE sig=?", (sig,)).fetchone()
         weights = load_weights(c)
         topics = taste_topics(c, weights)
         phrases, words = features(pin)
@@ -1571,10 +1678,7 @@ def explain(sig):
         down = sorted(((t, w) for t, w in tags.items() if w < -0.05), key=lambda x: x[1])[:6]
         ti = pin_topic(pin, topics, row["query"])
         avoided = [t for t, ws in avoid_list(c) if t in phrases or ws <= words]
-        aif, aid = ai_check(c, [(pin, row["emb"])])
-        m = ai_model(c)
-        ai = {"flag": aif[0], "marks": m["n"], "need": AI_MIN_MARKS, "threshold": AI_SIM, "margin": AI_MARGIN,
-              **(aid[0] or {})}
+        ai = {"flag": ai_check(c, [(pin, row["ia_nota"])])[0], "on": ia.ENABLED, "nota": row["ia_nota"], "corte": ia.CORTE}
         similar = None
         if visual.ENABLED and row["emb"]:
             cand = [(r, pw) for r, pw, _ in taste_rows(c) if pw > 0 and r["emb"] and r["sig"] != sig]
@@ -1634,8 +1738,8 @@ def _mmr_reorder_pins(pins, scores, info, penalty=0.35, thresh=0.80):
         best_i, best_sc = window[0], -1e9
         for i in window:
             sc = scores[i]
-            row = info.get(pins[i]["sig"])
-            e = row["emb"] if row else None
+            r = info.get(pins[i]["sig"])   # sqlite3.Row: não tem .get
+            e = r and r["emb"]
             if bmat is not None and e:
                 sim = float((bmat @ visual.from_blob(e)).max())
                 sc -= penalty * max(0.0, sim - thresh)
@@ -1643,8 +1747,8 @@ def _mmr_reorder_pins(pins, scores, info, penalty=0.35, thresh=0.80):
                 best_sc, best_i = sc, i
         picked.append(best_i)
         avail.remove(best_i)
-        row = info.get(pins[best_i]["sig"])
-        e = row["emb"] if row else None
+        r = info.get(pins[best_i]["sig"])   # sqlite3.Row: não tem .get
+        e = r and r["emb"]
         if e:
             picked_vecs.append(visual.from_blob(e))
     return [pins[i] for i in picked]
@@ -1682,32 +1786,33 @@ def collection_feed(cid, page=0):
             c.executemany("DELETE FROM queries WHERE query=? AND exhausted=1",
                           [(q,) for q in qs + boards[:2] + ([rq] if rq else [])])
     got, tried = [], 0
-    with fetch_lock:
-        for k in range(len(qs)):
-            if tried >= COL_QUERIES:
-                break
-            q = qs[(page * COL_QUERIES + k) % len(qs)]
-            try:
-                res = fetch_query(q)
-            except net.Blocked:
-                break
-            except Exception as e:
-                print(f"[aviso] busca '{q}' falhou: {e}", file=sys.stderr)
-                continue
-            if res:
-                tried += 1
-                got += res
-        if boards and page < len(boards):
-            try:
-                got += fetch_query(boards[page])[:15]
-            except Exception:
-                pass
-        if rq:      # + posts dos subreddits com o nome da coleção (no máx. o tanto que veio do Pinterest)
-            try:
-                got += fetch_query(rq)[:max(20, len(got))]
-            except Exception as e:
-                print(f"[aviso] Reddit '{rq}' falhou: {e}", file=sys.stderr)
-    embed_sigs([p["sig"] for p in got])
+    ahead = _EmbedAhead()
+    for k in range(len(qs)):
+        if tried >= COL_QUERIES:
+            break
+        q = qs[(page * COL_QUERIES + k) % len(qs)]
+        try:
+            res = fetch_query(q)
+        except net.Blocked:
+            break
+        except Exception as e:
+            print(f"[aviso] busca '{q}' falhou: {e}", file=sys.stderr)
+            continue
+        if res:
+            tried += 1
+            got += res
+            ahead.add(res)
+    if boards and page < len(boards):
+        try:
+            got += fetch_query(boards[page])[:15]
+        except Exception:
+            pass
+    if rq:      # + posts dos subreddits com o nome da coleção (no máx. o tanto que veio do Pinterest)
+        try:
+            got += fetch_query(rq)[:max(20, len(got))]
+        except Exception as e:
+            print(f"[aviso] Reddit '{rq}' falhou: {e}", file=sys.stderr)
+    ahead.finish([p["sig"] for p in got])
     qset = set(qs)
     with db_lock, db() as c:
         dedup, info = Dedup(c), _rows_for(c, got)
@@ -1752,7 +1857,7 @@ def collection_feed(cid, page=0):
 def _rows_for(c, pins):
     out = {}
     for p in pins:
-        r = c.execute("SELECT status, emb, phash, ai FROM pins WHERE sig=?", (p["sig"],)).fetchone()
+        r = c.execute("SELECT status, emb, phash, ai, ia_nota FROM pins WHERE sig=?", (p["sig"],)).fetchone()
         out[p["sig"]] = r
     return out
 
@@ -1772,7 +1877,8 @@ def search_feed(query, page=0):
             for cq, _ in combos:
                 c.execute("DELETE FROM queries WHERE query=? AND exhausted=1", (cq,))
     personal, pweight = [], {}
-    with fetch_lock:
+    ahead = _EmbedAhead()
+    try:
         for cq, w in combos:
             try:
                 got = fetch_query(cq)
@@ -1784,7 +1890,11 @@ def search_feed(query, page=0):
             for p in got:
                 pweight.setdefault(p["sig"], (cq, w))
             personal += got
+            ahead.add(got)
         base = fetch_query(query)
+    except BaseException:
+        ahead.finish([])
+        raise
     # O resultado combinado tem que ser mesmo sobre o que você buscou; senão vai pro bloco normal.
     def about(p):
         _, words = features(p)
@@ -1792,7 +1902,7 @@ def search_feed(query, page=0):
     rest = [p for p in personal if not about(p)]
     personal = [p for p in personal if about(p)]
     base = base + rest
-    embed_sigs([p["sig"] for p in personal + base])
+    ahead.finish([p["sig"] for p in personal + base])
     with db_lock, db() as c:
         weights = load_weights(c)
         dedup = Dedup(c)
@@ -1845,24 +1955,76 @@ def decorate(c, pins):
     return pins
 
 
-def resolve_video(sig):
-    """URL do MP4 do pin; se a busca não trouxe, pega do pin completo e guarda."""
+def resolve_video(sig, check=False):
+    """URL do vídeo do pin; se a busca não trouxe, pega do pin completo e guarda.
+    check=True confere se o endereço existe e, se não, procura o certo (o da busca pode ser só um palpite)."""
     with db_lock, db() as c:
         pin = get_pin(c, sig)
     if not pin:
         raise KeyError("pin desconhecido")
-    if pin.get("video") or not pin.get("is_video"):
-        return pin.get("video")
+    old = pin.get("video")
+    if not check and (old or not pin.get("is_video")):
+        return old
     try:
-        url = pinterest.pin_video(pin.get("id"))
+        url = old or pinterest.pin_video(pin.get("id"))
+        if check and url:
+            url = pinterest.find_video(url)
     except Exception as e:
         print(f"[aviso] não achei o vídeo do pin {sig}: {e}", file=sys.stderr)
         return None
     if url:
         pin["video"] = url
+        pin.pop("video_off", None)
+        if check:
+            pin["video_ok"] = True      # endereço conferido: não precisa procurar de novo
+    elif check:
+        pin["video_off"] = True         # o Pinterest respondeu que não existe em formato nenhum: não mostra mais
+    if url != old or check:
         with db_lock, db() as c:
-            c.execute("UPDATE pins SET data=? WHERE sig=?", (json.dumps(pin, ensure_ascii=False), sig))
+            c.execute("UPDATE pins SET data=?, shown=MAX(shown, ?) WHERE sig=?",
+                      (json.dumps(pin, ensure_ascii=False), int(bool(pin.get("video_off"))), sig))
     return url
+
+
+def check_videos(limit=40):
+    """Em segundo plano: confere os vídeos que ainda vão entrar no feed. O que não existe mais nem aparece."""
+    with db_lock, db() as c:
+        sigs = [r["sig"] for r in c.execute(
+            "SELECT sig FROM pins WHERE shown=0 AND status='' AND data LIKE '%\"video\": \"http%' "
+            "AND data NOT LIKE '%\"video_ok\"%' AND data NOT LIKE '%\"video_off\"%' ORDER BY added DESC LIMIT ?", (limit,))]
+    for sig in sigs:
+        if net.paused():
+            break
+        resolve_video(sig, check=True)
+
+
+HLS_DIR = os.path.join(DATA, "videos-montados")   # vídeos HLS já convertidos; guarda só os últimos
+HLS_KEEP = 20
+_hls_lock = threading.Lock()
+
+
+def hls_file(sig):
+    """MP4 montado de um vídeo que o Pinterest só tem em HLS (None se o pin não for um desses)."""
+    with db_lock, db() as c:
+        pin = get_pin(c, sig)
+    url = (pin or {}).get("video") or ""
+    if ".m3u8" not in url:
+        return None
+    dest = os.path.join(HLS_DIR, sig + ".mp4")
+    with _hls_lock:
+        if not os.path.exists(dest):
+            data = hls.baixar(url, lambda u: net.get_bytes(u, kind="video"))
+            os.makedirs(HLS_DIR, exist_ok=True)
+            with open(dest + ".part", "wb") as f:
+                f.write(data)
+            os.replace(dest + ".part", dest)
+            files = sorted((e for e in os.scandir(HLS_DIR) if e.name.endswith(".mp4")), key=lambda e: e.stat().st_mtime)
+            for e in files[:-HLS_KEEP]:
+                try:
+                    os.remove(e.path)
+                except OSError:
+                    pass            # está tocando agora
+    return dest
 
 
 def get_pin(c, sig):
@@ -1944,11 +2106,15 @@ def save_pin(sig, cid):
         shutil.copyfile(existing["file"], dest)
     else:
         dest = None
-        vurl = resolve_video(sig) if pin.get("is_video") or pin.get("video") else None
+        vurl = resolve_video(sig, check=True) if pin.get("is_video") or pin.get("video") else None
         if vurl:
             try:
-                dest = os.path.join(folder, sig + (os.path.splitext(urlparse(vurl).path)[1] or ".mp4"))
-                pinterest.download(vurl, dest)
+                if ".m3u8" in vurl:
+                    dest = os.path.join(folder, sig + ".mp4")
+                    shutil.copyfile(hls_file(sig), dest)
+                else:
+                    dest = os.path.join(folder, sig + (os.path.splitext(urlparse(vurl).path)[1] or ".mp4"))
+                    pinterest.download(vurl, dest)
                 poster = os.path.join(POSTER_DIR, sig + ".jpg")
                 if not os.path.exists(poster):
                     try:
@@ -2188,8 +2354,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.file(local_image(path[5:]))
                 if path.startswith("/media/"):
                     return self.file(local_media(path[7:]))
+                if path.startswith("/hls/"):
+                    return self.file(hls_file(os.path.basename(path)[:-4]))
                 if path == "/api/video":
-                    return self.send(200, {"url": resolve_video(qs["sig"])})
+                    url = resolve_video(qs["sig"], check=qs.get("check") == "1")
+                    with db_lock, db() as c:
+                        off = bool((get_pin(c, qs["sig"]) or {}).get("video_off"))
+                    return self.send(200, {"url": url, "off": off})
                 if path == "/api/feed":
                     q = qs.get("q", "").strip()
                     if q:
@@ -2237,7 +2408,8 @@ class Handler(BaseHTTPRequestHandler):
                         groups = [{"phrases": t["phrases"], "size": t["size"]} for t in visual_topics(c)]
                         aic = {"marked": c.execute("SELECT COUNT(*) FROM pins WHERE ai=1").fetchone()[0],
                                "hidden": c.execute("SELECT COUNT(*) FROM pins WHERE ai=2").fetchone()[0],
-                               "need": AI_MIN_MARKS}
+                               "on": ia.ENABLED,
+                               "seen": c.execute("SELECT COUNT(*) FROM pins WHERE ia_nota>=0").fetchone()[0]}
                         emb = c.execute("SELECT COUNT(*) FROM pins WHERE length(emb)>0").fetchone()[0]
                         pos, _, neg = taste_vectors(c) if visual.ENABLED else ([], [], [])
                         vis = {"enabled": visual.ENABLED, "error": visual.ERROR, "embedded": emb,
@@ -2296,11 +2468,13 @@ class Handler(BaseHTTPRequestHandler):
                         c.execute("DELETE FROM interests WHERE topic=?", (b["topic"],))
                     taste_changed()
                     return self.send(200, {"ok": True})
+                if path == "/api/ai/tela":
+                    return self.send(200, ia_tela(b.get("sigs") or []))
                 if path == "/api/ai":
                     with db_lock, db() as c:
                         if not get_pin(c, b["sig"]):
                             raise KeyError("pin desconhecido")
-                        c.execute("UPDATE pins SET ai=?, shown=1 WHERE sig=?", (1 if b.get("on", True) else 0, b["sig"]))
+                        c.execute("UPDATE pins SET ai=?, shown=1 WHERE sig=?", (1 if b.get("on", True) else -1, b["sig"]))
                     taste_changed()
                     return self.send(200, {"ok": True, "ai": bool(b.get("on", True))})
                 if path == "/api/terms/mute":
@@ -2398,6 +2572,9 @@ def main():
         print()
     print("Aprendizado visual: " + ("ligado" if visual.ENABLED else f"desligado ({visual.ERROR})"))
     threading.Thread(target=background_worker, daemon=True).start()
+    if ia.ENABLED:
+        threading.Thread(target=ia_worker, daemon=True).start()
+        _ia_wake.set()
     wake.set()
     if "--no-browser" not in sys.argv:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()

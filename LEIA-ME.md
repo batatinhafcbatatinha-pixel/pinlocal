@@ -5,7 +5,7 @@ Não usa login: **nada passa pela sua conta do Pinterest**, então não tem como
 
 ## Como usar
 Dê dois cliques em `iniciar.bat` (ou rode `python server.py`). O navegador abre em http://127.0.0.1:8765.
-Na primeira vez, ele instala o aprendizado visual (onnxruntime + modelo CLIP de ~85 MB) dentro da própria
+Na primeira vez, ele instala o aprendizado visual (onnxruntime + modelo CLIP de ~85 MB) e o filtro de IA (~115 MB) dentro da própria
 pasta, em `.venv` e `models`, sem mexer no resto do seu Python. Pra parar, feche a janela preta.
 
 - **Feed**: escolha alguns temas. Passe o mouse num pin pra ver **Salvar**, **👍 Mais** e **👎 Menos**. Clicar na imagem abre os detalhes, as tags e o botão "Buscar parecidos".
@@ -29,6 +29,10 @@ ao mesmo tempo. Imagens quase iguais a algo que você rejeitou somem. Começa a 
 Mesmo com apenas 2–3 imagens, estilos diferentes podem formar grupos separados.
 "Mostrar menos" prevalece sobre um salvamento ou uma abertura anterior: o pin deixa de reforçar
 seu gosto, inclusive na sessão atual. Desfazer a rejeição permite que o salvamento volte a contar.
+
+**O que separa o que você curte do que rejeita:** a partir de 6 curtidas e 6 "Mostrar menos", o app também
+treina, em milissegundos, um classificador só seu. Ele aprende diferenças dentro do mesmo tema (ex.: rua em preto
+e branco sim, rua colorida não) e só muda a ordem do feed. Por isso vale a pena usar o "Mostrar menos".
 
 **Pelas tags (apoio):** o Pinterest marca cada imagem com tags (ex.: "minimal editorial typography").
 Curtir soma +1, salvar +1,4, abrir o pin e ficar olhando (3 s ou mais) +0,3 a +0,5, e "mostrar menos" −1,5
@@ -62,6 +66,10 @@ também aparecem, e ~30% são recomendações fora dos seus temas que combinam c
 **Nada repetido:** o que você já salvou não aparece de novo no feed nem na busca, nem cópias dele
 (mesma imagem em outra resolução, recomprimida ou repostada), graças a um hash perceptual + o vetor visual.
 
+**Imagem feita por IA:** pins com "midjourney", "gerada com IA" e parecidos no texto somem na hora. Os outros
+passam por duas redes neurais no seu PC, em segundo plano e começando pelos que estão na tela, e somem se a
+chance de ser IA passar de 80%. O que você curtiu ou salvou nunca é escondido. Errou? Use **Desfazer**.
+
 **Vídeos:** pins de vídeo tocam no app (prévia ao passar o mouse, player ao abrir) e são salvos como .mp4.
 
 ## Reddit
@@ -83,7 +91,7 @@ e vídeos entram no mesmo feed, com o mesmo gosto e as mesmas coleções. Vídeo
 O Reddit não deixa ler sem login, e o Chrome não deixa programa de fora ler os cookies dele.
 Por isso a sessão vem por uma extensão pequena, só deste PC:
 
-1. No Chrome com a conta Batatinha, abra `chrome://extensions` e ligue o **Modo do desenvolvedor**.
+1. No Chrome, abra `chrome://extensions` e ligue o **Modo do desenvolvedor**.
 2. **Carregar sem compactação** → escolha a pasta `chrome-extension/` do PinLocal.
 3. Entre no reddit.com nesse perfil (se ainda não estiver logado).
 
@@ -106,6 +114,6 @@ outro (precisa do Chrome aberto de vez em quando). O servidor só aceita isso do
   - **Sua conta fica de fora:** só usa cookies anônimos de visitante, guardados na memória.
 - Backup: copie a pasta `data/` (o banco `pinlocal.db` + as imagens).
 - Se o aprendizado visual não instalar, o app funciona do mesmo jeito, só com as tags ("Meu gosto" mostra o status).
-  Neste PC, `msvcp140.dll` em System32 é de 2015 e quebra o onnxruntime. O `setup.py` contorna isso copiando uma
+  Em alguns PCs, a `msvcp140.dll` do System32 é antiga e quebra o onnxruntime. O `setup.py` contorna isso copiando uma
   versão nova só pra dentro da pasta do projeto. Reinstalar o Visual C++ Redistributable resolveria de vez:
   https://aka.ms/vs/17/release/vc_redist.x64.exe

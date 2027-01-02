@@ -1,4 +1,4 @@
-"""Reddit como fonte de pins, com a sessão do seu Chrome (perfil Batatinha).
+"""Reddit como fonte de pins, com a sessão do seu Chrome.
 
 O Chrome guarda os cookies criptografados só pra ele, então quem os entrega é a extensão em
 chrome-extension/: ela lê os cookies do reddit.com pela API do Chrome e manda pro PinLocal
@@ -158,10 +158,10 @@ def subs_for(tag):
 def _auth_header():
     tok = _state["cookies"].get("token_v2", "")
     if not tok:
-        raise NotLoggedIn("Reddit sem sessão: abra o Chrome (perfil Batatinha) com a extensão do PinLocal "
+        raise NotLoggedIn("Reddit sem sessão: abra o Chrome com a extensão do PinLocal "
                           "e entre no reddit.com uma vez.")
     if _token_exp(tok) < time.time():
-        raise NotLoggedIn("a sessão do Reddit venceu: abra o Chrome (perfil Batatinha) pra extensão renovar.")
+        raise NotLoggedIn("a sessão do Reddit venceu: abra o Chrome pra extensão renovar.")
     return "Bearer " + tok
 
 
